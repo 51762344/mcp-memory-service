@@ -19,6 +19,7 @@ Licensed under the MIT License. See LICENSE file in the project root for full li
 """
 import asyncio
 import logging
+import time
 from abc import ABC, abstractmethod
 from typing import List, Optional, Dict, Any, Sequence, Tuple, Set
 from datetime import datetime, timezone, timedelta, date
@@ -35,6 +36,81 @@ class EmbeddingModelMismatchError(RuntimeError):
         super().__init__(message)
         self.local_model = local_model
         self.remote_model = remote_model
+
+
+class UntaggedCountChanged(RuntimeError):
+    """Raised when the untagged set is no longer the size the caller confirmed.
+
+    ``delete-untagged`` is guarded by a confirmation count, and the count and
+    the delete are two awaits apart: another request can strip the last tag
+    off a memory in between, which would widen the delete past what the user
+    agreed to. The backends re-check the size where the rows are selected for
+    deletion - inside the connection lock and the transaction on SQLite - and
+    raise this before anything is written.
+    """
+
+    def __init__(self, expected: int, actual: int):
+        super().__init__(
+            f"Untagged memory count changed from {expected} to {actual} before the delete"
+        )
+        self.expected = expected
+        self.actual = actual
+
+
+class RecreateRefused(str):
+    """The (False, message) string store()/store_batch() return when ``recreate=False``
+    met a delete on record for the content_hash (#1560).
+
+    It *is* the plain message of the ``Tuple[bool, str]`` storage contract — a direct
+    caller that only logs or prints sees text — and it also carries the delete the
+    caller would have overridden, so entry points that answer structurally (REST 409,
+    MCP plain-text refusal) read attributes instead of parsing the text.
+
+    Attributes:
+        event_id: ``event_id`` of the dominant delete on record (what ADR-0012 v2 would
+            have stamped as ``recreate_of``).
+        hlc: the delete's ``[hlc_physical, hlc_logical, agent_id]`` anchor
+            (``recreate_of_hlc``). ``hlc_physical`` is epoch milliseconds.
+        deleted_at: ISO-8601 UTC timestamp derived from ``hlc_physical``.
+    """
+
+    event_id: str
+    hlc: list
+    deleted_at: str
+
+    def __new__(cls, event_id: str, hlc, *, flag_name: str = "recreate=True"):
+        anchor = list(hlc) if hlc is not None else []
+        physical = int(anchor[0] or 0) if anchor else 0
+        deleted_at = datetime.fromtimestamp(physical / 1000, tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        text = (
+            f"Not stored: this content was deleted on {deleted_at} "
+            f"(delete event {event_id}); pass {flag_name} to bring it back"
+        )
+        obj = super().__new__(cls, text)
+        obj.event_id = event_id
+        obj.hlc = anchor
+        obj.deleted_at = deleted_at
+        return obj
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {"event_id": self.event_id, "hlc": self.hlc, "deleted_at": self.deleted_at}
+
+
+def recreate_kwargs(storage: Any, recreate: Optional[bool]) -> Dict[str, bool]:
+    """Keyword arguments that forward ``recreate`` (#1560) to ``storage.store()``.
+
+    The flag is forwarded only when there is something to forward (``recreate`` is
+    not ``None``) **and** the backend says it can act on it
+    (``supports_recreate_refusal`` is ``True``). Every other backend — a third-party
+    ``MemoryStorage`` written before #1560, a test double with the previous
+    signature, a backend that keeps no delete record — receives exactly the call it
+    received before and is never handed a keyword it does not know.
+    """
+    if recreate is None or getattr(storage, "supports_recreate_refusal", False) is not True:
+        return {}
+    return {"recreate": recreate}
 
 
 class MemoryStorage(ABC):
@@ -69,6 +145,13 @@ class MemoryStorage(ABC):
         return False
 
     @property
+    def supports_recreate_refusal(self) -> bool:
+        """Backend can refuse to re-create deleted content (``store(recreate=False)``,
+        #1560) because it keeps a delete record to refuse against. Default False: the
+        flag is then never forwarded to this backend (see ``recreate_kwargs``)."""
+        return False
+
+    @property
     def requires_metadata_normalization(self) -> bool:
         """Backend needs metadata normalized/compressed before store (e.g. Cloudflare). Default False."""
         return False
@@ -84,7 +167,8 @@ class MemoryStorage(ABC):
         pass
 
     @abstractmethod
-    async def store(self, memory: Memory, skip_semantic_dedup: bool = False, store: Optional[str] = "default") -> Tuple[bool, str]:
+    async def store(self, memory: Memory, skip_semantic_dedup: bool = False, store: Optional[str] = "default",
+                    recreate: Optional[bool] = None) -> Tuple[bool, str]:
         """Store a memory. Returns (success, message).
 
         Args:
@@ -93,6 +177,15 @@ class MemoryStorage(ABC):
                 Exact hash deduplication is always enforced.
             store: Target store partition (multi-store, #57 Phase 1). Backends
                 that are not partitioned accept it and ignore it.
+            recreate: What to do when the content_hash has a delete on record
+                (ADR-0012 v2, #1560). ``None`` (default) keeps today's behaviour:
+                purge the tombstone and stamp the create with ``recreate_of`` —
+                direct callers (consolidation, ingestion, CLI, ``api/operations.py``)
+                are unchanged. ``False`` refuses the write: no tombstone purge, no
+                create event, and the message is a ``RecreateRefused`` naming the
+                delete's event_id and HLC. ``True`` purges and stamps as ``None``
+                does, but says so explicitly. Backends that keep no delete record
+                accept the flag and have nothing to refuse.
 
         Note: the #57 change added `store` to every concrete backend and to all
         four call sites (`services/memory_service.py`, `server/handlers/documents.py`,
@@ -102,7 +195,7 @@ class MemoryStorage(ABC):
         """
         pass
 
-    async def store_batch(self, memories: List[Memory]) -> List[Tuple[bool, str]]:
+    async def store_batch(self, memories: List[Memory], recreate: Optional[bool] = None) -> List[Tuple[bool, str]]:
         """
         Store multiple memories in a single operation.
 
@@ -112,6 +205,7 @@ class MemoryStorage(ABC):
 
         Args:
             memories: List of Memory objects to store
+            recreate: Same tri-state as ``store()`` (#1560); a refusal is per item.
 
         Returns:
             A list of (success, message) tuples, one for each memory in the batch.
@@ -120,7 +214,7 @@ class MemoryStorage(ABC):
             return []
 
         results = await asyncio.gather(
-            *(self.store(memory) for memory in memories),
+            *(self.store(memory, **recreate_kwargs(self, recreate)) for memory in memories),
             return_exceptions=True
         )
 
@@ -135,7 +229,7 @@ class MemoryStorage(ABC):
         return final_results
 
     @abstractmethod
-    async def retrieve(self, query: str, n_results: int = 5, tags: Optional[List[str]] = None, min_confidence: float = 0.0, include_superseded: bool = False, start_time: Optional[float] = None, end_time: Optional[float] = None, store: Optional[str] = None) -> List[MemoryQueryResult]:
+    async def retrieve(self, query: str, n_results: int = 5, tags: Optional[List[str]] = None, min_confidence: float = 0.0, include_superseded: bool = False, start_time: Optional[float] = None, end_time: Optional[float] = None, store: Optional[str] = None, as_of: Optional[float] = None) -> List[MemoryQueryResult]:
         """Retrieve memories by semantic search.
 
         Args:
@@ -147,6 +241,9 @@ class MemoryStorage(ABC):
             min_confidence: Minimum effective confidence score (0.0-1.0).
                   When > 0, stale memories below threshold are filtered out.
                   Default 0.0 disables filtering (backward compatible).
+            as_of: Optional epoch seconds for a point-in-time query (issue
+                  #1724): only memories with created_at <= as_of that had not
+                  yet been superseded at as_of are returned. None disables.
         """
         pass
 
@@ -158,6 +255,13 @@ class MemoryStorage(ABC):
         """Resolve a conflict. Default: not supported."""
         return False, "Conflict resolution not supported by this backend"
 
+    async def reconcile_conflict_tags(self, dry_run: bool = True) -> Dict[str, Any]:
+        """Clear conflict:unresolved from current memories with no current partner (#1840).
+
+        Default: not supported. Reported as such, not as a clean result.
+        """
+        return {"supported": False}
+
     async def retrieve_with_quality_boost(
         self,
         query: str,
@@ -166,7 +270,8 @@ class MemoryStorage(ABC):
         quality_boost: Optional[bool] = None,
         quality_weight: Optional[float] = None,
         include_superseded: bool = False,
-        store: Optional[str] = "default"
+        store: Optional[str] = "default",
+        as_of: Optional[float] = None,
     ) -> List[MemoryQueryResult]:
         """
         Retrieve memories with optional quality-based reranking.
@@ -211,12 +316,12 @@ class MemoryStorage(ABC):
 
         if not quality_boost:
             # Standard retrieval, no reranking
-            return await self.retrieve(query, n_results, tags=tags, include_superseded=include_superseded, store=store)
+            return await self.retrieve(query, n_results, tags=tags, include_superseded=include_superseded, store=store, as_of=as_of)
 
         # Quality-boosted retrieval
         # Step 1: Over-fetch (3x) to have pool for reranking
         oversample_factor = 3
-        candidates = await self.retrieve(query, n_results * oversample_factor, tags=tags, include_superseded=include_superseded, store=store)
+        candidates = await self.retrieve(query, n_results * oversample_factor, tags=tags, include_superseded=include_superseded, store=store, as_of=as_of)
 
         if not candidates:
             return []
@@ -252,12 +357,15 @@ class MemoryStorage(ABC):
         return candidates[:n_results]
 
     @abstractmethod
-    async def search_by_tag(self, tags: List[str], time_start: Optional[float] = None) -> List[Memory]:
+    async def search_by_tag(self, tags: List[str], time_start: Optional[float] = None, include_superseded: bool = True) -> List[Memory]:
         """Search memories by tags with optional time filtering.
 
         Args:
             tags: List of tags to search for
             time_start: Optional Unix timestamp (in seconds) to filter memories created after this time
+            include_superseded: If False, leave out memories replaced by a newer
+                version, as ``retrieve()`` does. Default True keeps every live
+                row for internal callers (#1803)
 
         Returns:
             List of Memory objects matching the tag criteria and time filter
@@ -272,6 +380,7 @@ class MemoryStorage(ABC):
         time_start: Optional[float] = None,
         time_end: Optional[float] = None,
         include_pending: bool = False,
+        include_superseded: bool = True,
     ) -> List[Memory]:
         """Search memories by tags with AND/OR semantics and time range filtering.
 
@@ -280,6 +389,7 @@ class MemoryStorage(ABC):
             operation: "AND" (all tags must match) or "OR" (any tag matches)
             time_start: Optional Unix timestamp for inclusive range start
             time_end: Optional Unix timestamp for inclusive range end
+            include_superseded: Same meaning as in ``search_by_tag`` (#1803)
 
         Returns:
             List of Memory objects matching the criteria
@@ -435,6 +545,14 @@ class MemoryStorage(ABC):
             List of Memory objects with matching content
         """
         raise NotImplementedError("Subclasses must implement get_by_exact_content")
+
+    # Whether get_by_hash, delete and update_memory_metadata confine to
+    # ``store``. True on sqlite_vec, hybrid, cloudflare and milvus; remote_http
+    # sets it at runtime from the peer's ``store_scoped_access`` and refuses a
+    # named store until then. A per-store credential is accepted only where
+    # this is True (store_grant_target, require_store_scope). The default stays
+    # False so a backend that has not said it confines is not trusted to.
+    get_by_hash_is_store_scoped: bool = False
 
     @abstractmethod
     async def get_by_hash(self, content_hash: str, store: Optional[str] = None) -> Optional[Memory]:
@@ -664,59 +782,58 @@ class MemoryStorage(ABC):
             # Deletion must never skip pending rows (they would silently survive and reappear
             # in search after embedding repair). Pending exclusion belongs on SEARCH paths only.
             if not use_optimized:
-                all_memories = await self.get_all_memories(store=store)
+                    from ..utils.time_parser import parse_boundary
 
-                for memory in all_memories:
-                    # Tag filter
-                    if tags:
-                        if tag_match == "any":
-                            # Match ANY tag
-                            if not any(tag in memory.tags for tag in tags):
-                                continue
-                        else:  # tag_match == "all"
-                            # Match ALL tags
-                            if not all(tag in memory.tags for tag in tags):
-                                continue
-
-                    # Time filters
-                    if before or after:
-                        # Parse memory creation time
+                    start_time = None
+                    end_time = None
+                    if after:
                         try:
-                            memory_date = datetime.fromisoformat(memory.created_at_iso.replace('Z', '+00:00')).date()
-                        except Exception:
-                            # Skip memories with invalid timestamps
+                            start_time = parse_boundary(after)
+                        except ValueError as e:
+                            return {
+                                "success": False,
+                                "deleted_count": 0,
+                                "deleted_hashes": [],
+                                "dry_run": dry_run,
+                                "error": f"Invalid after date format: {after}. Use YYYY-MM-DD",
+                            }
+                    if before:
+                        try:
+                            end_time = parse_boundary(before)
+                        except ValueError as e:
+                            return {
+                                "success": False,
+                                "deleted_count": 0,
+                                "deleted_hashes": [],
+                                "dry_run": dry_run,
+                                "error": f"Invalid before date format: {before}. Use YYYY-MM-DD",
+                            }
+
+                    all_memories = await self.get_all_memories(store=store)
+
+                    for memory in all_memories:
+                        # Tag filter
+                        if tags:
+                            if tag_match == "any":
+                                # Match ANY tag
+                                if not any(tag in memory.tags for tag in tags):
+                                    continue
+                            else:  # tag_match == "all"
+                                # Match ALL tags
+                                if not all(tag in memory.tags for tag in tags):
+                                    continue
+
+                        # Time filters
+                        created_at = memory.created_at
+                        if created_at is None:
+                            continue
+                        if start_time is not None and created_at <= start_time:
+                            continue
+                        if end_time is not None and created_at >= end_time:
                             continue
 
-                        if before:
-                            try:
-                                before_date = datetime.fromisoformat(before).date()
-                                if memory_date >= before_date:
-                                    continue
-                            except ValueError:
-                                return {
-                                    "success": False,
-                                    "deleted_count": 0,
-                                    "deleted_hashes": [],
-                                    "dry_run": dry_run,
-                                    "error": f"Invalid before date format: {before}. Use YYYY-MM-DD"
-                                }
-
-                        if after:
-                            try:
-                                after_date = datetime.fromisoformat(after).date()
-                                if memory_date <= after_date:
-                                    continue
-                            except ValueError:
-                                return {
-                                    "success": False,
-                                    "deleted_count": 0,
-                                    "deleted_hashes": [],
-                                    "dry_run": dry_run,
-                                    "error": f"Invalid after date format: {after}. Use YYYY-MM-DD"
-                                }
-
-                    # Memory passed all filters
-                    filtered_memories.append(memory)
+                        # Memory passed all filters
+                        filtered_memories.append(memory)
 
             # Dry run: return what would be deleted
             if dry_run:
@@ -782,7 +899,13 @@ class MemoryStorage(ABC):
         pass
 
     @abstractmethod
-    async def update_memory_metadata(self, content_hash: str, updates: Dict[str, Any], preserve_timestamps: bool = True) -> Tuple[bool, str]:
+    async def update_memory_metadata(
+        self,
+        content_hash: str,
+        updates: Dict[str, Any],
+        preserve_timestamps: bool = True,
+        store: Optional[str] = None,
+    ) -> Tuple[bool, str]:
         """
         Update memory metadata without recreating the entire memory entry.
 
@@ -790,6 +913,8 @@ class MemoryStorage(ABC):
             content_hash: Hash of the memory to update
             updates: Dictionary of metadata fields to update
             preserve_timestamps: Whether to preserve original created_at timestamp
+            store: Confine the update to this store; a memory in another store
+                is reported as not found. ``None`` or ``"all"`` is unscoped.
 
         Returns:
             Tuple of (success, message)
@@ -946,6 +1071,7 @@ class MemoryStorage(ABC):
         store: Optional[str] = "default",
         agent_id: Optional[str] = None,
         exclude_pending: bool = False,
+        include_superseded: bool = True,
     ) -> List[Memory]:
         """
         Get all memories in storage ordered by creation time (newest first).
@@ -964,6 +1090,10 @@ class MemoryStorage(ABC):
                 stages. Backends without local embeddings (e.g. Cloudflare)
                 MAY ignore the flag. Default False keeps the CRUD cost
                 envelope unchanged.
+            include_superseded: If False, leave out memories replaced by a
+                newer version (``superseded_by`` set), the way ``retrieve()``
+                does by default. Default True keeps every live row for the
+                sync, export and maintenance callers (#1803).
 
         Returns:
             List of Memory objects ordered by created_at DESC, optionally filtered by type and tags
@@ -979,13 +1109,15 @@ class MemoryStorage(ABC):
         """
         return ["default"]
 
-    async def count_all_memories(self, memory_type: Optional[str] = None, tags: Optional[List[str]] = None, tag_match: str = "any", stale_days: Optional[int] = None, store: Optional[str] = "default", agent_id: Optional[str] = None) -> int:
+    async def count_all_memories(self, memory_type: Optional[str] = None, tags: Optional[List[str]] = None, tag_match: str = "any", stale_days: Optional[int] = None, store: Optional[str] = "default", agent_id: Optional[str] = None, include_superseded: bool = True) -> int:
         """
         Get total count of memories in storage.
 
         Args:
             memory_type: Optional filter by memory type
             tags: Optional filter by tags (memories matching ANY of the tags)
+            include_superseded: If False, do not count superseded versions;
+                same meaning as in ``get_all_memories`` (#1803)
 
         Returns:
             Total number of memories, optionally filtered by type and/or tags
@@ -1005,6 +1137,18 @@ class MemoryStorage(ABC):
         # Default implementation: search then count
         memories = await self.search_by_tag(tags)
         return len(memories)
+
+    async def count_untagged_memories(self) -> int:
+        """Count memories with no tags (NULL, empty string, or whitespace only)."""
+        raise NotImplementedError("count_untagged_memories not supported by this backend")
+
+    async def delete_untagged_memories(self, expected_count: Optional[int] = None) -> Tuple[int, str]:
+        """Delete memories with no tags. Returns (affected_count, message)."""
+        raise NotImplementedError("delete_untagged_memories not supported by this backend")
+
+    async def get_db_embedding_dimension(self) -> Optional[int]:
+        """Get the embedding dimension configured in the underlying database table/collection."""
+        return None
 
     # NOTE: ``include_embeddings`` — see ``get_all_memories`` above.
     # Subclass signatures updated in the follow-up PR.
@@ -1138,6 +1282,86 @@ class MemoryStorage(ABC):
             },
         }
 
+    @staticmethod
+    def _post_filter_as_of(
+        results: List[MemoryQueryResult], as_of_ts: float
+    ) -> List[MemoryQueryResult]:
+        """Best-effort point-in-time post-filter (issue #1724).
+
+        For backends without SQL-level as_of support (cloudflare, milvus,
+        remote_http): drop memories created after as_of, and drop memories
+        that are superseded without a known replacement moment (their
+        supersede time cannot be proven to be after as_of, so they cannot be
+        shown as current at as_of). Backends with native support (sqlite_vec,
+        hybrid via primary) already filtered; this is a no-op for them.
+        """
+        filtered = []
+        for r in results:
+            created = r.memory.created_at
+            if created is not None and created > as_of_ts:
+                continue
+            sup_by = r.superseded_by
+            sup_at = r.superseded_at
+            if sup_by and (sup_at is None or sup_at <= as_of_ts):
+                continue
+            filtered.append(r)
+        return filtered
+
+    async def _get_supersession_map(
+        self, content_hashes: List[str], store: Optional[str] = None
+    ) -> Dict[str, Tuple[Optional[str], Optional[float]]]:
+        """Batch supersession-lineage lookup: content_hash -> (superseded_by, superseded_at).
+
+        Issue #1724 follow-up: exact / time-only / tag-only search paths build
+        results from raw Memory objects that never flow through retrieve(), so
+        their lineage fields are empty. The base implementation returns {}
+        (backend cannot provide it — those paths then get only the created_at
+        bound); SQLite overrides with a single batched query.
+        """
+        return {}
+
+    async def _enrich_supersession(
+        self, results: List[MemoryQueryResult], store: Optional[str] = None
+    ) -> List[MemoryQueryResult]:
+        """Backfill supersession lineage on results that lack it. Never raises:
+        on any failure the results pass through unchanged (created_at bound
+        still applies via _post_filter_as_of)."""
+        try:
+            need = [
+                r for r in results
+                if r.superseded_by is None and r.superseded_at is None
+            ]
+            if not need:
+                return results
+            mapping = await self._get_supersession_map(
+                [r.memory.content_hash for r in need], store=store
+            )
+            if not mapping:
+                return results
+            for r in need:
+                hit = mapping.get(r.memory.content_hash)
+                if hit:
+                    r.superseded_by, r.superseded_at = hit
+            return results
+        except Exception as e:
+            logger.warning(
+                "Supersession enrichment failed, continuing without lineage: %s",
+                _sanitize_log_value(str(e)),
+            )
+            return results
+
+    async def _drop_superseded(
+        self, results: List[MemoryQueryResult], store: Optional[str] = None
+    ) -> List[MemoryQueryResult]:
+        """Leave out superseded versions on the paths that bypass retrieve() (#1803).
+
+        retrieve() hides superseded rows by default; the exact, tag-only and
+        time-only search paths build their results from raw Memory objects, so
+        they backfill the lineage first and apply the same rule here.
+        """
+        results = await self._enrich_supersession(results, store=store)
+        return [r for r in results if not r.superseded_by]
+
     async def search_memories(
         self,
         query: Optional[str] = None,
@@ -1154,6 +1378,7 @@ class MemoryStorage(ABC):
         ranking_weights: Optional[Dict[str, float]] = None,
         store: Optional[str] = "default",
         agent_id: Optional[str] = None,
+        as_of: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Unified memory search with flexible modes and filters.
@@ -1301,6 +1526,23 @@ class MemoryStorage(ABC):
                             "error": f"Invalid before date format: {before}. Use YYYY-MM-DD"
                         }
 
+            # Point-in-time query (issue #1724): knowledge-time semantics —
+            # "what did the store contain at as_of". Accepts ISO dates and the
+            # YYYY / YYYY-MM shorthands (last day of the period).
+            as_of_ts = None
+            if as_of is not None:
+                from ..utils.time_parser import parse_as_of  # inline import
+                try:
+                    as_of_ts = parse_as_of(as_of)
+                except ValueError:
+                    return {
+                        "memories": [],
+                        "total": 0,
+                        "query": query,
+                        "mode": mode,
+                        "error": f"Invalid as_of date format: {as_of}. Use YYYY, YYYY-MM, or an ISO date/datetime"
+                    }
+
             # Perform search based on mode
             results = []
 
@@ -1322,6 +1564,7 @@ class MemoryStorage(ABC):
                     query, n_results=oversample,
                     include_superseded=include_superseded,
                     store=store,
+                    as_of=as_of_ts,
                 )
                 if candidates:
                     weights = RankedSearchWeights.from_dict(ranking_weights)
@@ -1347,6 +1590,16 @@ class MemoryStorage(ABC):
                     MemoryQueryResult(memory=m, relevance_score=1.0, debug_info=None)
                     for m in matched_memories
                 ]
+                # Issue #1724 follow-up: exact matches never flow through
+                # retrieve(), so backfill supersession lineage (for the status
+                # flags below) and apply the point-in-time bound. Without
+                # either, superseded versions are hidden as retrieve() does (#1803).
+                if as_of_ts is not None or include_superseded:
+                    results = await self._enrich_supersession(results, store=store)
+                if as_of_ts is not None:
+                    results = self._post_filter_as_of(results, as_of_ts)
+                elif not include_superseded:
+                    results = await self._drop_superseded(results, store=store)
                 pre_filter_count = len(results)
 
             elif mode in ("semantic", "hybrid"):
@@ -1387,7 +1640,8 @@ class MemoryStorage(ABC):
                                 query,
                                 n_results=fetch_limit,
                                 include_superseded=include_superseded,
-                                store=store
+                                store=store,
+                                as_of=as_of_ts,
                             )
                         else:
                             # Fall back to semantic if hybrid disabled in config
@@ -1400,10 +1654,11 @@ class MemoryStorage(ABC):
                                     quality_boost=True,
                                     quality_weight=quality_boost,
                                     include_superseded=include_superseded,
-                                    store=store
+                                    store=store,
+                                    as_of=as_of_ts,
                                 )
                             else:
-                                results = await self.retrieve(query, n_results=fetch_limit, tags=tags, include_superseded=include_superseded, start_time=start_time, end_time=end_time, store=store)
+                                results = await self.retrieve(query, n_results=fetch_limit, tags=tags, include_superseded=include_superseded, start_time=start_time, end_time=end_time, store=store, as_of=as_of_ts)
                     elif quality_boost > 0:
                         # Use quality-boosted retrieval
                         results = await self.retrieve_with_quality_boost(
@@ -1413,11 +1668,12 @@ class MemoryStorage(ABC):
                             quality_boost=True,
                             quality_weight=quality_boost,
                             include_superseded=include_superseded,
-                            store=store
+                            store=store,
+                            as_of=as_of_ts,
                         )
                     else:
                         # Standard semantic search
-                        results = await self.retrieve(query, n_results=fetch_limit, tags=tags, include_superseded=include_superseded, start_time=start_time, end_time=end_time, store=store)
+                        results = await self.retrieve(query, n_results=fetch_limit, tags=tags, include_superseded=include_superseded, start_time=start_time, end_time=end_time, store=store, as_of=as_of_ts)
 
                     pre_filter_count = len(results)
                 else:
@@ -1444,6 +1700,19 @@ class MemoryStorage(ABC):
                             MemoryQueryResult(memory=m, relevance_score=0.5, debug_info=None)
                             for m in all_memories
                         ]
+                        pre_filter_count = len(results)
+
+                    # Issue #1724 follow-up: time-only / tag-only paths also
+                    # bypass retrieve() — same enrichment + point-in-time bound
+                    # as the exact branch above.
+                    if as_of_ts is not None or include_superseded:
+                        results = await self._enrich_supersession(results, store=store)
+                    if as_of_ts is not None:
+                        results = self._post_filter_as_of(results, as_of_ts)
+                        pre_filter_count = len(results)
+                    elif not include_superseded:
+                        # Issue #1803: hide superseded versions, as retrieve() does.
+                        results = await self._drop_superseded(results, store=store)
                         pre_filter_count = len(results)
 
             # Apply time filters
@@ -1501,6 +1770,22 @@ class MemoryStorage(ABC):
                 mem_dict["similarity_score"] = r.relevance_score
                 if r.debug_info:
                     mem_dict["debug_info"] = r.debug_info
+                # Issue #1724: status flags. The status is evaluated at the
+                # query time (as_of when given, otherwise now): a memory whose
+                # supersede happened after as_of was still current then.
+                if include_superseded:
+                    query_ts = as_of_ts if as_of_ts is not None else time.time()
+                    sup_by = r.superseded_by
+                    sup_at = r.superseded_at
+                    is_superseded = bool(sup_by) and (sup_at is None or sup_at <= query_ts)
+                    mem_dict["status"] = "superseded" if is_superseded else "current"
+                    if sup_by:
+                        mem_dict["superseded_by"] = sup_by
+                    if sup_at is not None:
+                        mem_dict["superseded_at"] = sup_at
+                        mem_dict["superseded_at_iso"] = (
+                            datetime.fromtimestamp(sup_at, tz=timezone.utc).isoformat()
+                        )
                 memories.append(mem_dict)
 
             # Build response

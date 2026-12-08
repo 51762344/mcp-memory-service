@@ -18,6 +18,7 @@ CSV document loader for tabular data files.
 
 import csv
 import logging
+import re
 from pathlib import Path
 from typing import AsyncGenerator, List, Optional
 import asyncio
@@ -25,6 +26,7 @@ import io
 
 from .base import DocumentLoader, DocumentChunk
 from .chunker import TextChunker, ChunkingStrategy
+from ..compat import _sanitize_log_value
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +107,7 @@ class CSVLoader(DocumentLoader):
         max_rows_per_chunk = kwargs.get('max_rows_per_chunk', 50)
         include_row_numbers = kwargs.get('include_row_numbers', True)
 
-        logger.info(f"Extracting chunks from CSV file: {file_path}")
+        logger.info("Extracting chunks from CSV file: %s", _sanitize_log_value(file_path))
 
         try:
             # Read CSV data
@@ -114,7 +116,7 @@ class CSVLoader(DocumentLoader):
             )
 
             if not rows:
-                logger.warning(f"CSV file {file_path} appears to be empty")
+                logger.warning("CSV file %s appears to be empty", _sanitize_log_value(file_path))
                 return
 
             # Prepare headers
@@ -152,7 +154,7 @@ class CSVLoader(DocumentLoader):
                 )
 
         except Exception as e:
-            logger.error(f"Error extracting from CSV file {file_path}: {type(e).__name__} - {str(e)}")
+            logger.error("Error extracting from CSV file %s: %s - %s", _sanitize_log_value(file_path), _sanitize_log_value(type(e).__name__), _sanitize_log_value(e))
             raise ValueError(f"Failed to extract CSV content: {str(e)}") from e
 
     async def _read_csv_file(
@@ -257,8 +259,11 @@ class CSVLoader(DocumentLoader):
         """
         delimiters = [',', ';', '\t', '|', ':']
 
-        # Sample first few lines
-        lines = content.split('\n')[:5]
+        # Sample the first few lines. Split only at CSV line endings and drop blank
+        # rows: a trailing newline would otherwise add an empty sample line whose
+        # zero count breaks the consistency check below and silently falls back to
+        # a comma.
+        lines = [line for line in re.split(r'\r\n|\r|\n', content) if line.strip()][:5]
         if len(lines) < 2:
             return ','  # Default fallback
 

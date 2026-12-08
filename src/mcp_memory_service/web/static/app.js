@@ -9,6 +9,17 @@ class MemoryDashboard {
     // Delay between individual file uploads to avoid overwhelming the server (ms)
     static INDIVIDUAL_UPLOAD_DELAY = 500;
 
+    // What the island says while a consolidation phase runs (#2011). The keys are the
+    // phase names consolidate() announces; any other name shows as plain "Running".
+    static CONSOLIDATION_PHASE_TEXT = {
+        relevance: 'Scoring relevance ({horizon})',
+        clustering: 'Clustering ({horizon})',
+        associations: 'Finding associations ({horizon})',
+        compression: 'Compressing clusters ({horizon})',
+        forgetting: 'Applying forgetting ({horizon})',
+        finalizing: 'Finalizing ({horizon})',
+    };
+
     // Static configuration for settings modal system information
     static SYSTEM_INFO_CONFIG = {
         settingsVersion: {
@@ -18,54 +29,56 @@ class MemoryDashboard {
             // authenticated /api/health/detailed endpoint, which is already
             // fetched by loadSystemInfo().
             sources: [{ path: 'version', api: 'detailedHealth' }],
-            formatter: (value) => value || 'N/A'
+            formatter: (value, app) => value || app.t('modal.settings.system.notAvailable', 'N/A')
         },
         settingsBackend: {
             sources: [
                 { path: 'storage.storage_backend', api: 'detailedHealth' },
                 { path: 'storage.backend', api: 'detailedHealth' }
             ],
-            formatter: (value) => value || 'N/A'
+            formatter: (value, app) => value || app.t('modal.settings.system.notAvailable', 'N/A')
         },
         settingsPrimaryBackend: {
             sources: [
                 { path: 'storage.primary_backend', api: 'detailedHealth' },
                 { path: 'storage.backend', api: 'detailedHealth' }
             ],
-            formatter: (value) => value || 'N/A'
+            formatter: (value, app) => value || app.t('modal.settings.system.notAvailable', 'N/A')
         },
         settingsEmbeddingModel: {
             sources: [
                 { path: 'storage.primary_stats.embedding_model', api: 'detailedHealth' },
                 { path: 'storage.embedding_model', api: 'detailedHealth' }
             ],
-            formatter: (value) => value || 'N/A'
+            formatter: (value, app) => value || app.t('modal.settings.system.notAvailable', 'N/A')
         },
         settingsEmbeddingDim: {
             sources: [
                 { path: 'storage.primary_stats.embedding_dimension', api: 'detailedHealth' },
                 { path: 'storage.embedding_dimension', api: 'detailedHealth' }
             ],
-            formatter: (value) => value || 'N/A'
+            formatter: (value, app) => value || app.t('modal.settings.system.notAvailable', 'N/A')
         },
         settingsDbSize: {
             sources: [
                 { path: 'storage.primary_stats.database_size_mb', api: 'detailedHealth' },
                 { path: 'storage.database_size_mb', api: 'detailedHealth' }
             ],
-            formatter: (value) => (value != null) ? `${value.toFixed(2)} MB` : 'N/A'
+            formatter: (value, app) => (value != null) ? `${value.toFixed(2)} MB` : app.t('modal.settings.system.notAvailable', 'N/A')
         },
         settingsTotalMemories: {
             sources: [{ path: 'storage.total_memories', api: 'detailedHealth' }],
-            formatter: (value) => (value != null) ? value.toLocaleString() : 'N/A'
+            formatter: (value, app) => (value != null) ? value.toLocaleString() : app.t('modal.settings.system.notAvailable', 'N/A')
         },
         settingsUptime: {
             sources: [{ path: 'uptime_seconds', api: 'detailedHealth' }],
-            formatter: (value) => (value != null) ? MemoryDashboard.formatUptime(value) : 'N/A'
+            formatter: (value, app) => (value != null) ? app.formatUptime(value) : app.t('modal.settings.system.notAvailable', 'N/A')
         },
         settingsOAuthEnabled: {
             sources: [{ path: 'oauth_enabled', api: 'oauthStatus' }],
-            formatter: (value) => (value === true) ? '✓ Enabled' : (value === false) ? 'Disabled' : 'N/A'
+            formatter: (value, app) => (value === true) ? app.t('modal.settings.system.enabled', '✓ Enabled')
+                : (value === false) ? app.t('modal.settings.system.disabled', 'Disabled')
+                : app.t('modal.settings.system.notAvailable', 'N/A')
         }
     };
 
@@ -73,6 +86,7 @@ class MemoryDashboard {
         this.apiBase = 'api';
         this.eventSource = null;
         this.memories = [];
+        this.tagManagementMinCount = 2;
         this.currentView = 'dashboard';
         // 国际化状态
         this.currentLang = 'en';
@@ -81,9 +95,15 @@ class MemoryDashboard {
         this.supportedLanguages = ['en', 'zh'];
         this.languageMetadata = {}; // Stores language metadata (flags, names, etc.)
         this.searchResults = [];
-        this.isLoading = false;
         this.liveSearchEnabled = true;
         this.debounceTimer = null;
+        // Upload ids with a removal in flight. A re-render replaces the button with an
+        // enabled one, so the guard has to live on the dashboard, not on the DOM node.
+        this._pendingRemovals = new Set();
+        // The button currently on screen per pending upload. A re-render replaces the
+        // node removeDocument() was handed, and the finally block has to re-enable the
+        // visible one or a failed removal cannot be retried.
+        this._pendingRemovalButtons = new Map();
 
         // Authentication state
         this.authState = {
@@ -99,10 +119,14 @@ class MemoryDashboard {
         this._sseReconnectAttempts = 0;
         this._syncMonitorInterval = null;
         this._lastAuthFailureToast = null;
+        this._dashboardRefreshTimer = null;
+        this._dashboardRefreshInterval = null;
+        this._dashboardRefreshInFlight = false;
+        this._syncCountdownInterval = null;
 
         // Settings with defaults
         this.settings = {
-            theme: 'light',
+            theme: 'system',
             viewDensity: 'comfortable',
             previewLines: 3
         };
@@ -115,6 +139,10 @@ class MemoryDashboard {
         // Knowledge graph view state
         this.graphLayout = 'force';
         this.graphRingCenterId = null;
+        this._graphFocusedNode = null;
+        this._graphFocusNeighbors = new Set();
+        this._graphClickTimer = null;
+        this._graph2dClickTimer = null;
 
         // Bind methods
         this.handleSearch = this.handleSearch.bind(this);
@@ -133,13 +161,16 @@ class MemoryDashboard {
         await this.initI18n();
         this.loadSettings();
         this.applyTheme();
+        this.watchSystemColorScheme();
         this.setupEventListeners();
+        this.setupMemoryDeepLinks();
+        this.setupStatusIsland();
         this.setupAuthListeners();
 
         // Check for secure context
         if (location.protocol !== 'https:' && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
             console.warn('⚠️ Insecure connection detected. Credentials should be transmitted over HTTPS.');
-            this.showToast('Warning: Connection not secure. Please use HTTPS in production.', 'warning');
+            this.showToast(this.t('toast.connectionInsecure', 'Warning: Connection not secure. Please use HTTPS in production.'), 'warning');
         }
 
         // Detect authentication requirement before loading data or starting
@@ -159,7 +190,8 @@ class MemoryDashboard {
         await this.loadVersion();
         await this.loadMemoryTypes();
         await this.loadDashboardData();
-        this.updateConnectionStatus('connected');
+        this.restoreViewFromUrl();
+        await this.openMemoryFromUrl();
 
         // Initialize sync status monitoring for hybrid mode
         await this.checkSyncStatus();
@@ -389,6 +421,62 @@ class MemoryDashboard {
     }
 
     /**
+     * Set an element's text from the catalog. Text without values keeps its
+     * key in data-i18n, so applyTranslations() translates it again after a
+     * language switch. Text with values drops the key, so a switch cannot put
+     * back the element's earlier text.
+     */
+    setTranslatedText(el, key, fallback, vars) {
+        if (!el) return;
+        el.textContent = this.t(key, fallback, vars);
+        if (vars) {
+            delete el.dataset.i18n;
+        } else {
+            el.dataset.i18n = key;
+        }
+    }
+
+    /**
+     * Set text that is not a single catalog string (a date, a size, a value
+     * from the server) and drop any data-i18n key, so a language switch
+     * leaves it alone.
+     */
+    setValueText(el, text) {
+        if (!el) return;
+        el.textContent = text;
+        delete el.dataset.i18n;
+    }
+
+    /**
+     * Markup for an element whose whole text is one catalog string. It carries
+     * the key, so a language switch translates it again without a re-render.
+     */
+    staticTextHtml(tag, className, key, fallback, style = '') {
+        const classAttr = className ? ` class="${className}"` : '';
+        const styleAttr = style ? ` style="${style}"` : '';
+        return `<${tag}${classAttr}${styleAttr} data-i18n="${key}">${this.escapeHtml(this.t(key, fallback))}</${tag}>`;
+    }
+
+    /**
+     * Set a {count} string and keep the key. data-count (and data-extra) let
+     * the next applyTranslations() fill the same numbers in the new language
+     * instead of leaving the {count} placeholder.
+     */
+    setCountedText(el, key, fallback, count, extra) {
+        if (!el) return;
+        const vars = { count };
+        el.dataset.i18n = key;
+        el.dataset.count = String(count);
+        if (extra === undefined) {
+            delete el.dataset.extra;
+        } else {
+            vars.extra = extra;
+            el.dataset.extra = extra;
+        }
+        el.textContent = this.t(key, fallback, vars);
+    }
+
+    /**
      * 应用翻译到 DOM
      */
     async applyTranslations() {
@@ -397,7 +485,21 @@ class MemoryDashboard {
             const { i18n, i18nHtml, i18nPlaceholder, i18nAria, i18nTitle } = el.dataset;
 
             if (i18n) {
-                const text = this.t(i18n, el.textContent?.trim() || '');
+                const fallback = el.textContent?.trim() || '';
+                // A {count} string keeps its number in data-count. Without that,
+                // this pass would write the placeholder, and on a parent it
+                // would erase a child that held the number.
+                const template = this.translations?.[i18n]
+                    || this.fallbackTranslations?.[i18n]
+                    || fallback;
+                const vars = {};
+                if (template.includes('{count}') && el.hasAttribute('data-count')) {
+                    vars.count = el.getAttribute('data-count');
+                }
+                if (template.includes('{extra}') && el.hasAttribute('data-extra')) {
+                    vars.extra = el.getAttribute('data-extra');
+                }
+                const text = this.t(i18n, fallback, vars);
                 if (text) el.textContent = text;
             }
 
@@ -433,6 +535,8 @@ class MemoryDashboard {
                 : this.t('search.modeManual', modeText.textContent);
         }
 
+        this.statusIsland?.refresh();
+
         // 更新语言按钮状态
         this.updateLanguageSwitcher();
     }
@@ -444,7 +548,53 @@ class MemoryDashboard {
         if (!this.supportedLanguages.includes(lang) || lang === this.currentLang) return;
         await this.loadTranslations(lang);
         await this.applyTranslations();
+        await this.rerenderActiveView();
         this.showToast(this.t('toast.languageSwitched', 'Language switched'), 'success', 2000);
+    }
+
+    /**
+     * Re-render the JavaScript-built text of the active view after a language
+     * switch (#1807). applyTranslations() only reaches data-i18n elements.
+     * Cached views re-render without a request; the others re-run the loader
+     * they use on open. The knowledge graph is left alone to keep its camera.
+     * Browse is skipped: its tag cloud has no translated text, and re-rendering
+     * it would hide the memories of a selected tag. No scroll restore: every
+     * renderer swaps its content in one step, so the page height holds.
+     */
+    async rerenderActiveView() {
+        try {
+            // The active-filter chips sit in the search view but keep their
+            // text while another view is open, so rebuild them on every switch.
+            this.updateActiveFilters();
+            switch (this.currentView) {
+                case 'dashboard':
+                    this.renderRecentMemories(this.memories);
+                    break;
+                case 'search':
+                    if (this.searchResults.length) this.renderSearchResults(this.searchResults);
+                    break;
+                case 'analytics':
+                    await Promise.all([
+                        this.loadAnalyticsOverview(),
+                        this.loadMemoryGrowthChart(),
+                        this.loadTagUsageChart(),
+                        this.loadMemoryTypesChart(),
+                        this.loadActivityHeatmapChart(),
+                        this.loadTopTagsReport(),
+                        this.loadRecentActivityReport(),
+                        this.loadStorageReport(),
+                        this.loadRelationshipTypesChart()
+                    ]);
+                    break;
+                case 'documents':
+                case 'manage':
+                case 'qualityAnalytics':
+                    await this.loadViewData(this.currentView);
+                    break;
+            }
+        } catch (error) {
+            console.warn('Re-render after language switch failed:', error);
+        }
     }
 
     /**
@@ -482,8 +632,8 @@ class MemoryDashboard {
                 if (textDiv && textDiv.classList.contains('detail-content-text')) {
                     textDiv.classList.toggle('detail-content-collapsed');
                     e.target.textContent = textDiv.classList.contains('detail-content-collapsed')
-                        ? '▼ Show full content'
-                        : '▲ Collapse';
+                        ? `▼ ${this.t('modal.memoryDetails.showFullContent', 'Show full content')}`
+                        : `▲ ${this.t('modal.memoryDetails.collapse', 'Collapse')}`;
                 }
             }
         });
@@ -508,6 +658,17 @@ class MemoryDashboard {
         // Navigation
         document.querySelectorAll('.nav-item').forEach(item => {
             item.addEventListener('click', this.handleNavigation);
+        });
+
+        // Escape key clears knowledge graph focus mode if active (#1855)
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && this._graphFocusedNode) {
+                const fsModal = document.getElementById('graphFullscreenModal');
+                const isFs = (fsModal && (fsModal.style.display !== 'none' || fsModal.classList.contains('active'))) || this._graphFullscreenOpen;
+                if (!isFs) {
+                    this.clearGraphFocus(false);
+                }
+            }
         });
 
         // Language dropdown
@@ -684,8 +845,9 @@ class MemoryDashboard {
         document.getElementById('cleanupDuplicatesBtn')?.addEventListener('click', this.handleCleanupDuplicates.bind(this));
         document.getElementById('deleteByDateBtn')?.addEventListener('click', this.handleBulkDeleteByDate.bind(this));
         document.getElementById('deleteUntaggedBtn')?.addEventListener('click', this.handleDeleteUntagged.bind(this));
-        document.getElementById('optimizeDbBtn')?.addEventListener('click', this.handleOptimizeDatabase.bind(this));
-        document.getElementById('rebuildIndexBtn')?.addEventListener('click', this.handleRebuildIndex.bind(this));
+        document.getElementById('ontologyAddTypeBtn')?.addEventListener('click', this.handleAddMemoryType.bind(this));
+        document.getElementById('ontologySetRetentionBtn')?.addEventListener('click', this.handleSetRetention.bind(this));
+        this.initializeManageTabs();
 
         // Analytics tab event listeners
         document.getElementById('growthPeriodSelect')?.addEventListener('change', this.handleGrowthPeriodChange.bind(this));
@@ -751,6 +913,7 @@ class MemoryDashboard {
             // credential travels in a body no access-log line contains, and the
             // ticket is dead within a minute and cannot be replayed.
             const sseUrl = new URL(`${this.apiBase}/events`, document.baseURI);
+            this.updateConnectionStatus('connecting');
             if (this.authState.apiKey) {
                 this._openSSEWithTicket(sseUrl);
                 return;
@@ -773,11 +936,20 @@ class MemoryDashboard {
      */
     _connectSSE(sseUrl) {
         this.eventSource = new EventSource(sseUrl.toString());
+        let opened = false;
 
         this.eventSource.onopen = () => {
             // Reset backoff on successful connection
             this._sseReconnectAttempts = 0;
             this.updateConnectionStatus('connected');
+            // #2011: a new EventSource carries no Last-Event-ID, so the end of a run
+            // that finished while no stream was open is never replayed to it. The
+            // browser's own retry of this same source does carry it and keeps the runs.
+            if (!opened) {
+                opened = true;
+                this._forgetConsolidationRuns();
+            }
+            this._scheduleDashboardRefresh();
         };
 
         this.eventSource.onmessage = (event) => {
@@ -805,6 +977,55 @@ class MemoryDashboard {
                 this.handleSyncCompleted(data);
             } catch (error) {
                 console.error('Error parsing sync_completed event:', error);
+            }
+        });
+
+        // Issue #1557: the scheduled delta-sync cycle emits a per-peer
+        // completion event; refresh the dashboard and sync panel on receipt.
+        this.eventSource.addEventListener('sync_delta_completed', (event) => {
+            try {
+                const data = JSON.parse(event.data);
+                this.handleSyncDeltaCompleted(data);
+            } catch (error) {
+                console.error('Error parsing sync_delta_completed event:', error);
+            }
+        });
+
+        // Issue #1557: memories stored/deleted by any client (GUI, MCP tools,
+        // remote storage) previously left dashboard widgets stale until a
+        // manual reload. The backend already broadcasts these events; now the
+        // dashboard listens and refreshes itself (debounced).
+        this.eventSource.addEventListener('memory_stored', () => {
+            this._scheduleDashboardRefresh();
+        });
+
+        this.eventSource.addEventListener('memory_deleted', () => {
+            this._scheduleDashboardRefresh();
+        });
+
+        // #2011: consolidate() announces a run's start and each phase it runs.
+        this.eventSource.addEventListener('consolidation_started', (event) => {
+            try {
+                this.handleConsolidationStarted(JSON.parse(event.data));
+            } catch (error) {
+                console.error('Error parsing consolidation_started event:', error);
+            }
+        });
+
+        this.eventSource.addEventListener('consolidation_phase', (event) => {
+            try {
+                this.handleConsolidationPhase(JSON.parse(event.data));
+            } catch (error) {
+                console.error('Error parsing consolidation_phase event:', error);
+            }
+        });
+
+        this.eventSource.addEventListener('consolidation_completed', (event) => {
+            try {
+                const data = JSON.parse(event.data);
+                this.handleConsolidationCompleted(data);
+            } catch (error) {
+                console.error('Error parsing consolidation_completed event:', error);
             }
         });
 
@@ -862,7 +1083,7 @@ class MemoryDashboard {
                 // what a retry can fix.
                 if (resp.status === 401 || resp.status === 403) {
                     console.error(`SSE ticket refused (${resp.status}); not retrying`);
-                    this.updateConnectionStatus('error');
+                    this.updateConnectionStatus('unauthorized');
                     return;
                 }
                 if (!resp.ok) throw new Error(`ticket request failed: ${resp.status}`);
@@ -875,7 +1096,8 @@ class MemoryDashboard {
                 if (attempt !== this._sseSetupGeneration) return;
                 if (i === maxAttempts - 1) {
                     console.error('SSE ticket exchange failed:', err);
-                    this.updateConnectionStatus('error');
+                    // Network or server trouble, not a refusal: the reader can try again.
+                    this.updateConnectionStatus('disconnected');
                     return;
                 }
                 // 250ms, 500ms, 1000ms — short, because the user is waiting
@@ -916,32 +1138,22 @@ class MemoryDashboard {
     handleSyncProgress(data) {
         console.log('Sync progress:', data);
 
-        // Update sync status display if visible
-        const syncStatus = document.getElementById('syncStatus');
-        if (syncStatus) {
-            const progressText = `Syncing: ${data.synced_count}/${data.total_count} (${data.progress_percentage}%)`;
-            syncStatus.textContent = progressText;
-            syncStatus.className = 'sync-status syncing';
-        }
+        // The event comes every ten memories; the island shows its percentage.
+        this._syncProgressAt = Date.now();
+        this._reportSync({
+            state: 'busy',
+            text: { key: 'sync.status.syncing', fallback: 'Syncing' },
+            progress: data.progress_percentage,
+            actions: this._syncEventActions('syncing'),
+        });
 
         // Update memory count in real-time if on dashboard
         if (this.currentView === 'dashboard') {
             const memoryCountElement = document.getElementById('totalMemories');
             if (memoryCountElement && data.synced_count) {
                 // Refresh the detailed health to get accurate count
-                this.loadDashboardData().catch(err => console.error('Error refreshing dashboard:', err));
+                this._scheduleDashboardRefresh();
             }
-        }
-
-        // Show toast notification for manual sync
-        if (data.sync_type === 'manual') {
-            this.showToast(
-                data.message || this.t('toast.syncing', 'Syncing: {synced}/{total}', {
-                    synced: data.synced_count,
-                    total: data.total_count
-                }),
-                'info'
-            );
         }
     }
 
@@ -951,24 +1163,236 @@ class MemoryDashboard {
     handleSyncCompleted(data) {
         console.log('Sync completed:', data);
 
-        // Update sync status display
-        const syncStatus = document.getElementById('syncStatus');
-        if (syncStatus) {
-            syncStatus.textContent = 'Synced';
-            syncStatus.className = 'sync-status synced';
+        // Inside a force sync this is only the pull: the upload follows in the same
+        // request, so the row stays running and forceSync() settles it at the end.
+        if (this._isForceSyncing) {
+            this._reportSync({
+                state: 'busy',
+                text: { key: 'sync.status.syncing', fallback: 'Syncing' },
+                progress: 'unknown',
+                actions: this._syncEventActions('syncing'),
+            });
+            return;
         }
+
+        const synced = { key: 'sync.status.synced', fallback: 'Synced' };
+        // The poll that follows keeps this confirmation, so the row carries its own
+        // actions: without them "Sync now" is gone until the next regular poll.
+        const actions = this._syncEventActions('synced');
+        this._reportSync({ state: 'success', text: synced, actions, settle: { state: 'ready', text: synced, actions } });
 
         // Refresh dashboard data to show updated counts
         if (this.currentView === 'dashboard') {
-            this.loadDashboardData().catch(err => console.error('Error refreshing dashboard:', err));
+            this._scheduleDashboardRefresh();
         }
 
         // Also refresh sync status for hybrid mode
         this.checkSyncStatus().catch(err => console.error('Error checking sync status:', err));
+    }
 
-        // Show completion notification
-        const message = data.message || `Sync completed: ${data.synced_count} memories synced`;
-        this.showToast(message, 'success');
+    /** Refresh dashboard and peer status once for a burst of cycle events. */
+    handleSyncDeltaCompleted(data) {
+        console.log('Delta-sync completed:', data);
+        // The event is sent per peer, but the island shows one state for the whole
+        // source: one peer finishing must not paper over another peer's error or its
+        // non-synced state, so the confirmation is skipped while the source is red, and
+        // it settles to the peers' combined state rather than a blanket "Synced"
+        // (#2003).
+        if (data?.success) {
+            const current = this.statusIsland?.get?.('delta-sync') || null;
+            const peers = this._deltaSyncPeers || [];
+            const peerFailing = peers.some((peer) => peer?.health === 'error');
+            if (current?.state !== 'error' && !peerFailing) {
+                this.statusIsland?.report('delta-sync', {
+                    state: 'success',
+                    label: { key: 'sync.deltaSync', fallback: 'Delta sync' },
+                    text: { key: 'island.deltaSync.completed', fallback: 'Delta sync finished' },
+                    settle: this._deltaSyncSettle(peers),
+                });
+            }
+        }
+        this._scheduleDashboardRefresh();
+    }
+
+    /** What a confirmation becomes after five seconds: the peers' combined state. */
+    _deltaSyncSettle(peers) {
+        const entry = peers.length
+            ? this._deltaSyncIslandEntry(peers, false)
+            : { text: { key: 'sync.status.synced', fallback: 'Synced' } };
+        return { state: 'ready', text: entry.text };
+    }
+
+    /**
+     * Runs the server announced and has not ended yet, by run_id, oldest first (#2011).
+     * Runs can overlap (a scheduled one and one started by hand), so the island shows
+     * the newest, and the end of one run cannot clear another that is still going.
+     */
+    _consolidationRuns() {
+        this._activeConsolidations ??= new Map();
+        return this._activeConsolidations;
+    }
+
+    /**
+     * A fresh stream cannot tell which tracked runs are still going (#2011): forget
+     * them, so a run that ended unseen does not stay busy. A run that is still going
+     * comes back with its next phase or its completion.
+     */
+    _forgetConsolidationRuns() {
+        const runs = this._consolidationRuns();
+        if (runs.size === 0) return;
+        runs.clear();
+        const shown = this.statusIsland?.get?.('consolidation');
+        if (shown?.state === 'busy') {
+            this.statusIsland.clear?.('consolidation');
+        } else if (shown?.state === 'error' && shown.settle) {
+            // Closing the failure must not reveal a run that may have ended.
+            this.statusIsland.report('consolidation', {
+                state: 'error', label: shown.label, text: shown.text, dismissible: shown.dismissible,
+            });
+        }
+    }
+
+    /** A run started: the island shows it as busy, without a percentage. */
+    handleConsolidationStarted(data) {
+        if (!data?.run_id) return;
+        const runs = this._consolidationRuns();
+        runs.delete(data.run_id);
+        runs.set(data.run_id, { horizon: data.time_horizon, phase: null });
+        this._reportConsolidationRunning();
+    }
+
+    /** A phase started. A dashboard opened mid-run learns of the run here. */
+    handleConsolidationPhase(data) {
+        if (!data?.run_id) return;
+        const runs = this._consolidationRuns();
+        const run = runs.get(data.run_id);
+        if (run) run.phase = data.phase;
+        else runs.set(data.run_id, { horizon: data.time_horizon, phase: data.phase });
+        this._reportConsolidationRunning();
+    }
+
+    /** The island entry for the newest run still going, or null when none is. */
+    _consolidationBusyEntry() {
+        const run = [...this._consolidationRuns().values()].pop();
+        if (!run) return null;
+        const vars = { horizon: run.horizon };
+        const phaseText = Object.hasOwn(MemoryDashboard.CONSOLIDATION_PHASE_TEXT, run.phase)
+            ? MemoryDashboard.CONSOLIDATION_PHASE_TEXT[run.phase]
+            : null;
+        return {
+            state: 'busy',
+            label: { key: 'island.source.consolidation', fallback: 'Consolidation' },
+            text: phaseText
+                ? { key: `island.consolidation.phase.${run.phase}`, fallback: phaseText, vars }
+                : { key: 'island.consolidation.running', fallback: 'Running ({horizon})', vars },
+            // Phases differ too much in cost for a percentage to be true.
+            progress: 'unknown',
+        };
+    }
+
+    /**
+     * Show the running run. A failure the reader has not closed stays in front, and
+     * closing it reveals the run that is still going.
+     */
+    _reportConsolidationRunning() {
+        const running = this._consolidationBusyEntry();
+        if (!running || !this.statusIsland) return;
+        const shown = this.statusIsland.get?.('consolidation');
+        if (shown?.state === 'error') {
+            this.statusIsland.report('consolidation', {
+                state: 'error', label: shown.label, text: shown.text, dismissible: shown.dismissible, settle: running,
+            });
+            return;
+        }
+        this.statusIsland.report('consolidation', running);
+    }
+
+    /**
+     * Handle the end of a run: a confirmation that goes after a few seconds, or a
+     * failure that stays until the reader closes it or the next run ends. While
+     * another run is still going, its busy state stays: a success only refreshes the
+     * numbers, and a failure is shown in front of it.
+     */
+    handleConsolidationCompleted(data) {
+        const vars = { horizon: data.time_horizon };
+        const label = { key: 'island.source.consolidation', fallback: 'Consolidation' };
+        if (data.run_id) this._consolidationRuns().delete(data.run_id);
+        const running = this._consolidationBusyEntry();
+        if (running) {
+            if (data.success) {
+                this._reportConsolidationRunning();
+            } else {
+                this.statusIsland?.report('consolidation', {
+                    state: 'error',
+                    label,
+                    text: { key: 'island.consolidation.failed', fallback: 'Failed ({horizon})', vars },
+                    dismissible: true,
+                    settle: running,
+                });
+            }
+            this._scheduleDashboardRefresh();
+            return;
+        }
+        if (data.success) {
+            this.statusIsland?.report('consolidation', {
+                state: 'success',
+                label,
+                text: { key: 'island.consolidation.completed', fallback: 'Finished ({horizon})', vars },
+            });
+        } else {
+            this.statusIsland?.report('consolidation', {
+                state: 'error',
+                label,
+                text: { key: 'island.consolidation.failed', fallback: 'Failed ({horizon})', vars },
+                dismissible: true,
+            });
+        }
+        this._scheduleDashboardRefresh();
+    }
+
+    /**
+     * Refresh dashboard widgets after accumulating real-time events (issue #1557).
+     *
+     * Multiple SSE events arriving in quick succession (e.g. one delta-sync
+     * cycle touching several peers, or a store/delete burst) collapse into a
+     * single refresh within ~1s of the first event, instead of one refetch each.
+     */
+    _scheduleDashboardRefresh(delayMs = 1000) {
+        if (this._dashboardRefreshTimer) {
+            return; // a refresh is already pending; it will pick up this event too
+        }
+        this._dashboardRefreshTimer = setTimeout(async () => {
+            this._dashboardRefreshTimer = null;
+            if (document.hidden) return;
+            if (this._dashboardRefreshInFlight) {
+                this._scheduleDashboardRefresh(delayMs);
+                return;
+            }
+            this._dashboardRefreshInFlight = true;
+            try {
+                await Promise.all([
+                    this.checkSyncStatus(),
+                    this.currentView === 'dashboard' ? this.loadDashboardData({ silent: true }) : Promise.resolve()
+                ]);
+            } catch (error) {
+                console.error('Error refreshing live data:', error);
+            } finally {
+                this._dashboardRefreshInFlight = false;
+            }
+        }, delayMs);
+    }
+
+    /**
+     * Stop any pending dashboard refresh / countdown tickers (called on destroy).
+     */
+    stopLiveRefresh() {
+        if (this._dashboardRefreshTimer) {
+            clearTimeout(this._dashboardRefreshTimer);
+            this._dashboardRefreshTimer = null;
+        }
+        clearInterval(this._dashboardRefreshInterval);
+        this._dashboardRefreshInterval = null;
+        this._stopSyncCountdown();
     }
 
     /**
@@ -1003,9 +1427,11 @@ class MemoryDashboard {
             // Populate typeFilter (search filter) - keep "All types" option
             const typeFilter = document.getElementById('typeFilter');
             if (typeFilter) {
+                const selected = typeFilter.value;
                 const allOpt = document.createElement('option');
                 allOpt.value = '';
-                allOpt.textContent = this.t('search.filters.type.all') || 'All types';
+                allOpt.dataset.i18n = 'search.filters.type.all';
+                allOpt.textContent = this.t('search.filters.type.all', 'All types');
                 const typeOpts = types.map(t => {
                     const opt = document.createElement('option');
                     opt.value = t;
@@ -1013,10 +1439,17 @@ class MemoryDashboard {
                     return opt;
                 });
                 typeFilter.replaceChildren(allOpt, ...typeOpts);
+                // Keep the user's type filter. If that type was just removed, the filter
+                // falls back to "All types" and the search reruns so results and badge match.
+                if (types.includes(selected)) {
+                    typeFilter.value = selected;
+                } else if (selected) {
+                    typeFilter.dispatchEvent(new Event('change'));
+                }
             }
 
             // Populate all memoryType selects (document upload + add memory modal)
-            document.querySelectorAll('select.memory-type-select, select#memoryType').forEach(select => {
+            document.querySelectorAll('select.memory-type-select, select#uploadMemoryType, select#memoryType').forEach(select => {
                 const currentValue = select.value;
                 const opts = types.map(t => {
                     const opt = document.createElement('option');
@@ -1035,8 +1468,7 @@ class MemoryDashboard {
     /**
      * Load initial dashboard data
      */
-    async loadDashboardData() {
-        this.setLoading(true);
+    async loadDashboardData({ silent = false } = {}) {
 
         try {
             // Load recent memories for dashboard display
@@ -1055,9 +1487,7 @@ class MemoryDashboard {
 
         } catch (error) {
             console.error('Error loading dashboard data:', error);
-            this.showToast(this.t('toast.loadDashboardFail', 'Failed to load dashboard data'), 'error');
-        } finally {
-            this.setLoading(false);
+            if (!silent) this.showToast(this.t('toast.loadDashboardFail', 'Failed to load dashboard data'), 'error');
         }
     }
 
@@ -1065,7 +1495,6 @@ class MemoryDashboard {
      * Load browse view data (tags)
      */
     async loadBrowseData() {
-        this.setLoading(true);
         try {
             // Load tags with counts from the dedicated endpoint
             const tagsResponse = await this.apiCall('/tags');
@@ -1076,8 +1505,6 @@ class MemoryDashboard {
         } catch (error) {
             console.error('Error loading browse data:', error);
             this.showToast(this.t('toast.loadBrowseFail', 'Failed to load browse data'), 'error');
-        } finally {
-            this.setLoading(false);
         }
     }
 
@@ -1085,7 +1512,6 @@ class MemoryDashboard {
      * Load documents view data
      */
     async loadDocumentsData() {
-        this.setLoading(true);
         try {
             // Load upload history
             await this.loadUploadHistory();
@@ -1094,8 +1520,6 @@ class MemoryDashboard {
         } catch (error) {
             console.error('Error loading documents data:', error);
             this.showToast(this.t('toast.loadDocumentsFail', 'Failed to load documents data'), 'error');
-        } finally {
-            this.setLoading(false);
         }
     }
 
@@ -1118,7 +1542,7 @@ class MemoryDashboard {
             // Show a message in the history container instead of just logging
             const historyContainer = document.getElementById('uploadHistory');
             if (historyContainer) {
-                historyContainer.innerHTML = '<p style="text-align: center; color: var(--error);">Failed to load upload history. Please check the console for details.</p>';
+                historyContainer.innerHTML = `<p style="text-align: center; color: var(--error);">${this.escapeHtml(this.t('documents.uploadHistoryError', 'Failed to load upload history. Please check the console for details.'))}</p>`;
             }
         }
     }
@@ -1131,7 +1555,7 @@ class MemoryDashboard {
         if (!historyContainer) return;
 
         if (uploads.length === 0) {
-            historyContainer.innerHTML = '<p style="text-align: center; color: var(--neutral-500);">No uploads yet. Start by uploading some documents!</p>';
+            historyContainer.innerHTML = `<p style="text-align: center; color: var(--neutral-500);" data-i18n="documents.noUploads">${this.escapeHtml(this.t('documents.noUploads', 'No uploads yet'))}</p>`;
             return;
         }
 
@@ -1160,24 +1584,26 @@ class MemoryDashboard {
                         <div class="upload-status ${statusClass}">
                             <span>${statusText}</span>
                             ${upload.errors && upload.errors.length > 0 ? `
-                                <span title="${this.escapeHtml(upload.errors.join('; '))}">⚠️</span>
+                                <span class="upload-error-count" title="${this.escapeHtml(upload.errors.join('; '))}">${this.escapeHtml(this.t('documents.uploadErrorCount', 'Errors: {count}', { count: upload.errors.length }))}</span>
                             ` : ''}
                         </div>
                         ${upload.status === 'completed' && hasMemories ? `
                             <div class="upload-actions">
                                 <button class="btn-icon btn-view-memory"
-                                title="View memory chunks">
+                                title="${this.escapeHtml(this.t('documents.viewChunksTip', 'View memory chunks'))}"
+                                data-i18n-title="documents.viewChunksTip">
                                     <svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24">
                                         <path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/>
                                     </svg>
-                                    <span>View</span>
+                                    <span data-i18n="documents.view">${this.escapeHtml(this.t('documents.view', 'View'))}</span>
                                 </button>
                                 <button class="btn-icon btn-remove"
-                                title="Remove document and memories">
+                                title="${this.escapeHtml(this.t('documents.removeWithMemoriesTip', 'Remove document and memories'))}"
+                                data-i18n-title="documents.removeWithMemoriesTip">
                                     <svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24">
                                         <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>
                                     </svg>
-                                    <span>Remove</span>
+                                    <span data-i18n="documents.remove">${this.escapeHtml(this.t('documents.remove', 'Remove'))}</span>
                                 </button>
                             </div>
                         ` : ''}
@@ -1187,6 +1613,11 @@ class MemoryDashboard {
         }).join('');
 
         historyContainer.innerHTML = historyHtml;
+        // A re-render during a removal rebuilds these buttons; keep the ones that
+        // are on screen now disabled and reachable from the finally block.
+        historyContainer.querySelectorAll('.upload-item').forEach((item) => {
+            this._trackRemovalButton(item.dataset.uploadId, item.querySelector('.btn-remove'));
+        });
     }
 
     /**
@@ -1237,7 +1668,7 @@ class MemoryDashboard {
         // Configuration controls - cache for performance
         this.chunkSizeInput = document.getElementById('chunkSize');
         this.chunkOverlapInput = document.getElementById('chunkOverlap');
-        this.memoryTypeInput = document.getElementById('memoryType');
+        this.memoryTypeInput = document.getElementById('uploadMemoryType');
         const chunkSizeValue = document.getElementById('chunkSizeValue');
         const chunkOverlapValue = document.getElementById('chunkOverlapValue');
 
@@ -1249,7 +1680,7 @@ class MemoryDashboard {
         }
 
         // Chunking help info icon
-        const infoIcon = document.querySelector('.info-icon');
+        const infoIcon = document.querySelector('.info-icon-chunk');
         if (infoIcon) {
             infoIcon.addEventListener('click', () => {
                 this.toggleChunkingHelp();
@@ -1357,7 +1788,7 @@ class MemoryDashboard {
                 if (button.classList.contains('btn-view-memory')) {
                     this.viewDocumentMemory(uploadId);
                 } else if (button.classList.contains('btn-remove')) {
-                    this.removeDocument(uploadId, filename);
+                    this.removeDocument(uploadId, filename, button);
                 }
             });
         }
@@ -1412,7 +1843,7 @@ class MemoryDashboard {
         const hasFiles = this.selectedFiles && this.selectedFiles.length > 0;
 
         if (uploadBtn) {
-            uploadBtn.disabled = !hasFiles;
+            uploadBtn.disabled = !hasFiles || this._uploading;
             uploadBtn.textContent = hasFiles ?
                 `Upload & Ingest ${this.selectedFiles.length} file${this.selectedFiles.length > 1 ? 's' : ''}` :
                 'Upload & Ingest';
@@ -1440,8 +1871,8 @@ class MemoryDashboard {
         }
         if (this.modeDescription) {
             this.modeDescription.innerHTML = mode === 'batch'
-                ? '<small>All selected files will be processed together with the same tags.</small>'
-                : '<small>Each file will be processed individually with the same tags.</small>';
+                ? `<small data-i18n="documents.modeDescription">${this.escapeHtml(this.t('documents.modeDescription', 'All selected files will be processed together with the same tags.'))}</small>`
+                : `<small data-i18n="documents.modeDescriptionIndividual">${this.escapeHtml(this.t('documents.modeDescriptionIndividual', 'Each file will be processed individually with the same tags.'))}</small>`;
         }
 
         console.log(`Processing mode set to: ${mode}`);
@@ -1455,19 +1886,35 @@ class MemoryDashboard {
             this.showToast(this.t('toast.noFiles', 'No files selected'), 'error');
             return;
         }
+        // The upload button is disabled while the request runs; this also covers a second trigger.
+        if (this._uploading) return;
 
         const tags = document.getElementById('docTags')?.value || '';
         const chunkSize = this.chunkSizeInput?.value || 1000;
         const chunkOverlap = this.chunkOverlapInput?.value || 200;
         const memoryType = this.memoryTypeInput?.value || 'document';
 
+        this._clearOperationError('upload-batch');
+        // An explicit retry can switch modes; clear only the selected files.
+        for (const file of this.selectedFiles) {
+            this._clearOperationError(`upload-request-${JSON.stringify([file.name, file.size, file.lastModified])}`);
+        }
+        this._uploading = true;
+        const uploadBtn = document.getElementById('uploadBtn');
+        if (uploadBtn) uploadBtn.disabled = true;
+        // No page overlay: the island shows the transfer, then each import by its own row.
+        this.statusIsland?.report('upload-batch', {
+            state: 'busy',
+            progress: 'unknown',
+            label: { key: 'nav.documents', fallback: 'Documents' },
+            text: { key: 'island.upload.processing', fallback: 'Importing' },
+        });
         try {
-            this.setLoading(true);
-
             if (this.selectedFiles.length === 1 || this.processingMode === 'individual') {
                 // Individual file processing (single file or individual mode for multiple files)
                 for (let i = 0; i < this.selectedFiles.length; i++) {
                     const file = this.selectedFiles[i];
+                    const source = `upload-request-${JSON.stringify([file.name, file.size, file.lastModified])}`;
                     try {
                         await this.uploadSingleDocument(file, {
                             tags,
@@ -1482,13 +1929,11 @@ class MemoryDashboard {
                         }
                     } catch (error) {
                         console.error(`Failed to upload ${file.name}:`, error);
-                        this.showToast(
-                            this.t('toast.uploadFileFail', 'Failed to upload {name}: {message}', {
-                                name: file.name,
-                                message: error.message
-                            }),
-                            'error'
-                        );
+                        this._reportOperationError(source, {
+                            key: 'toast.uploadFileFail',
+                            fallback: 'Failed to upload {name}: {message}',
+                            vars: { name: file.name, message: error.message },
+                        }, { fallback: file.name });
                         // Continue with remaining files
                     }
                 }
@@ -1502,9 +1947,10 @@ class MemoryDashboard {
                 });
             }
 
+            this.statusIsland?.clear('upload-batch');
+
             // Clear selection and reload history
             this.selectedFiles = [];
-            this.updateUploadButton();
             await this.loadUploadHistory();
 
             // Reset drop zone
@@ -1516,9 +1962,9 @@ class MemoryDashboard {
                         <svg width="48" height="48" fill="currentColor" viewBox="0 0 24 24">
                             <path d="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2M18,20H6V4H13V9H18V20Z"/>
                         </svg>
-                        <h3>Drag & drop files here</h3>
-                        <p>or <button id="fileSelectBtn" class="link-button">browse to select files</button></p>
-                        <p class="supported-formats">Supported formats: PDF, DOCX, PPTX, TXT, MD, JSON</p>
+                        <h3 data-i18n="documents.dropTitle">${this.escapeHtml(this.t('documents.dropTitle', 'Drag & drop files here'))}</h3>
+                        <p data-i18n-html="documents.dropSubtitle">${this.t('documents.dropSubtitle', 'or <button id="fileSelectBtn" class="link-button">browse to select files</button>')}</p>
+                        <p class="supported-formats" data-i18n="documents.supported">${this.escapeHtml(this.t('documents.supported', 'Supported formats: PDF, DOCX, PPTX, TXT, MD, JSON'))}</p>
                         <input type="file" id="fileInput" multiple accept=".pdf,.docx,.pptx,.txt,.md,.json" style="display: none;">
                     `;
                 }
@@ -1528,9 +1974,12 @@ class MemoryDashboard {
 
         } catch (error) {
             console.error('Upload error:', error);
-            this.showToast(this.t('toast.uploadFailed', 'Upload failed: {message}', { message: error.message }), 'error');
+            this._reportOperationError('upload-batch', {
+                key: 'toast.uploadFailed', fallback: 'Upload failed: {message}', vars: { message: error.message },
+            }, { key: 'nav.documents', fallback: 'Documents' });
         } finally {
-            this.setLoading(false);
+            this._uploading = false;
+            this.updateUploadButton();
         }
     }
 
@@ -1562,7 +2011,7 @@ class MemoryDashboard {
         console.log(`Upload response status: ${response.status}`);
 
         if (!response.ok) {
-            let errorMessage = `Upload failed with status ${response.status}`;
+            let errorMessage = this.t('documents.uploadStatusError', 'Upload failed with status {status}', { status: response.status });
             try {
                 const error = await response.json();
                 console.error('Upload error details:', error);
@@ -1620,7 +2069,7 @@ class MemoryDashboard {
 
         if (!response.ok) {
             const error = await response.json();
-            throw new Error(error.detail || 'Batch upload failed');
+            throw new Error(error.detail || this.t('documents.batchUploadFailed', 'Batch upload failed'));
         }
 
         const result = await response.json();
@@ -1644,9 +2093,12 @@ class MemoryDashboard {
         const pollStatus = async () => {
             try {
                 const statusResponse = await this.apiCall(`/documents/status/${uploadId}`);
+                this._reportUpload(uploadId, statusResponse);
                 this.updateUploadProgress(uploadId, statusResponse);
 
-                if (statusResponse.progress >= 100 || statusResponse.status === 'completed' || statusResponse.status === 'failed') {
+                // Only an end state stops the poll: a batch reaches 100% before it is
+                // marked completed, and the island has to see that answer.
+                if (statusResponse.status === 'completed' || statusResponse.status === 'failed') {
                     // Upload completed, refresh history
                     this.loadUploadHistory();
                 } else {
@@ -1654,7 +2106,8 @@ class MemoryDashboard {
                     setTimeout(pollStatus, 2000); // Poll every 2 seconds
                 }
             } catch (error) {
-                // If polling fails, try again with longer interval
+                // If polling fails, try again with longer interval. The island keeps
+                // the last answer: one failed poll is not a failed import.
                 setTimeout(pollStatus, 5000);
             }
         };
@@ -1682,114 +2135,433 @@ class MemoryDashboard {
     }
 
     /**
+     * Report one document import to the status island as its own row, named after
+     * the file, so it stays visible from every tab and parallel imports do not merge.
+     */
+    _reportUpload(uploadId, upload) {
+        if (!this.statusIsland || !upload) return;
+        // A file name is not translated, so the label has no catalog key.
+        const label = { fallback: upload.filename || String(uploadId) };
+        const reason = Array.isArray(upload.errors) && upload.errors.length ? String(upload.errors[0]) : '';
+        let entry;
+        switch (upload.status) {
+            case 'queued':
+                entry = { state: 'busy', progress: 'unknown', text: { key: 'island.upload.queued', fallback: 'Waiting to start' } };
+                break;
+            case 'processing':
+                entry = { state: 'busy', progress: upload.progress, text: { key: 'island.upload.processing', fallback: 'Importing' } };
+                break;
+            case 'completed':
+                if (reason) {
+                    // A batch is "completed" once any chunk was stored, even when other
+                    // chunks or files failed. That must stay until the reader closes it.
+                    entry = {
+                        state: 'error',
+                        dismissible: true,
+                        text: { key: 'island.upload.partial', fallback: 'Imported with errors: {error}', vars: { error: reason } },
+                    };
+                    break;
+                }
+                // No settle: the row leaves by itself after its confirmation.
+                entry = { state: 'success', text: { key: 'island.upload.completed', fallback: 'Imported' } };
+                break;
+            case 'failed': {
+                entry = {
+                    state: 'error',
+                    dismissible: true,
+                    // The server's own message; without one, a catalog text.
+                    text: reason ? { fallback: reason } : { key: 'island.upload.failed', fallback: 'Import failed' },
+                };
+                break;
+            }
+            default:
+                return;
+        }
+        this.statusIsland.report(`upload-${uploadId}`, { ...entry, label });
+    }
+
+    /** Report hybrid sync to the status island as one source, named in its panel. */
+    _reportSync(entry) {
+        this.statusIsland?.report('sync', { ...entry, label: { key: 'island.source.sync', fallback: 'Cloud sync' } });
+    }
+
+    /**
+     * Map a GET /sync/status answer to the status island. The poll runs every ten
+     * seconds and after every progress event, so it must not undo what the SSE events
+     * reported: a running sync keeps its percentage, and a confirmation keeps its time.
+     * Only an error gets through.
+     */
+    _reportSyncStatus(syncStatus) {
+        if (!this.statusIsland) return;
+        const current = this.statusIsland.get?.('sync') || null;
+        if (!syncStatus.is_hybrid) {
+            if (current) this.statusIsland.clear('sync');
+            return;
+        }
+        const entry = this._syncIslandEntry(syncStatus);
+        // An explicit paused/stopped answer must replace a running row at once:
+        // the progress guard otherwise keeps it for up to a minute and hides Resume.
+        const paused = syncStatus.is_paused || !syncStatus.is_running;
+        if (entry.state !== 'error' && !paused) {
+            if (this._syncProgressRunning(current)) {
+                // The percentage stays, but after a resume the row must offer Pause again.
+                this._reportSync({ state: 'busy', text: current.text, progress: current.progress, actions: [this._syncPauseAction()] });
+                return;
+            }
+            if (current?.state === 'success' && entry.state === 'ready') return;
+        }
+        this._reportSync(entry);
+    }
+
+    /**
+     * The actions for a row an SSE event writes. The events carry no status, so the
+     * last poll answer decides between pause and resume; its `status` is from before
+     * the event and is replaced by what the event says.
+     */
+    _syncEventActions(status) {
+        const last = this._lastSyncStatus;
+        return last?.is_hybrid ? this._syncActions({ ...last, status }) : [];
+    }
+
+    /**
+     * Whether the island shows a sync the progress events still describe. The poll
+     * cannot tell: /sync/status says "syncing" only for `actively_syncing`, which the
+     * storage never reports, so during a pull it answers "synced" or "pending". A
+     * minute without an event (a dropped stream) hands the row back to the poll.
+     */
+    _syncProgressRunning(current) {
+        return current?.state === 'busy' && typeof current.progress === 'number'
+            && Date.now() - (this._syncProgressAt || 0) < 60000;
+    }
+
+    /**
+     * The actions the sync row offers, from the status the poll holds (#2007):
+     * pause while a sync runs, resume while paused, "sync now" the rest of the
+     * time. They live where the status lives — on the island row — instead of the
+     * compact dashboard control, which a node without hybrid sync never saw anyway.
+     */
+    _syncActions(syncStatus) {
+        if (syncStatus.is_paused || !syncStatus.is_running) {
+            return [{
+                id: 'resume',
+                label: { key: 'sync.resumeTitle', fallback: 'Resume sync' },
+                run: () => this.resumeSync(),
+            }];
+        }
+        // "pending" means queued background uploads; the worker is still running,
+        // so Pause is the useful control there too. Only an idle queue gets Sync now.
+        if (syncStatus.status === 'syncing' || syncStatus.status === 'pending') {
+            return [this._syncPauseAction()];
+        }
+        return [{
+            id: 'sync-now',
+            label: { key: 'sync.nowTitle', fallback: 'Sync now' },
+            run: () => this.forceSync(),
+        }];
+    }
+
+    /** Pause rides on the running row; the SSE progress handler reuses it. */
+    _syncPauseAction() {
+        return {
+            id: 'pause',
+            label: { key: 'sync.pauseTitle', fallback: 'Pause sync' },
+            run: () => this.pauseSync(),
+        };
+    }
+
+    /** The island entry for a sync status; the poll carries no percentage. */
+    _syncIslandEntry(syncStatus) {
+        const actions = this._syncActions(syncStatus);
+        if (syncStatus.is_paused || !syncStatus.is_running) {
+            return { state: 'ready', text: { key: 'sync.status.paused', fallback: 'Paused' }, actions };
+        }
+        switch (syncStatus.status) {
+            case 'syncing':
+                return { state: 'busy', progress: 'unknown', text: { key: 'sync.status.syncing', fallback: 'Syncing' }, actions };
+            case 'pending':
+                return { state: 'ready', text: { key: 'sync.status.pending', fallback: 'Pending' }, actions };
+            case 'error':
+                return { state: 'error', text: { key: 'sync.status.error', fallback: 'Error' }, actions };
+            default:
+                return { state: 'ready', text: { key: 'sync.status.synced', fallback: 'Synced' }, actions };
+        }
+    }
+
+    /**
+     * Report the scheduled delta-sync cycles to the status island as their own
+     * source, named after the panel they belong to.
+     *
+     * The island shows one state per source, while the delta-sync panel prints a
+     * peer's error line next to the server's own verdict. So the island keys its
+     * `error` on `peer.health`, the verdict the server already computed
+     * (`_overall_sync_status` in consolidation/scheduler.py): `incomplete` means the
+     * memories synced and only the ontology backlog is retried next cycle, so it is
+     * not a failure a reader has to act on (#2003).
+     *
+     * There is no progress and no percentage: the server announces a cycle only once
+     * it has ended. A cycle that is still running is shown as "Syncing" rather than
+     * as the "Pending" a peer without a first cycle gets, because `last_cycle_at` is
+     * reset while a cycle runs and "Pending" would misdescribe it.
+     */
+    _reportDeltaSyncStatus(delta) {
+        if (!this.statusIsland) return;
+        const peers = delta?.peers || [];
+        if (!delta?.configured || !peers.length) {
+            // No peers configured means nothing to report; a source that is gone is cleared.
+            this.statusIsland.clear('delta-sync');
+            return;
+        }
+        this._deltaSyncPeers = peers;
+        const entry = this._deltaSyncIslandEntry(peers, delta.enabled === false);
+        const current = this.statusIsland.get?.('delta-sync') || null;
+        // The poll runs every ten seconds and must not replace the confirmation the
+        // completed-cycle event reported a moment earlier. Only the plain "Synced"
+        // entry is held back: "Incomplete", "Syncing" and "Pending" have to be able to
+        // correct a confirmation that a single peer's completion produced (#2003).
+        if (entry.state === 'ready' && entry.text.key === 'sync.status.synced' && current?.state === 'success') {
+            // Keep the confirmation on screen, but refresh what it will step back to: the
+            // settle was computed from the peers of the poll that reported it, which may
+            // have caught a cycle still running. Re-reporting the same text updates the
+            // settle without restarting the five-second timer (#2003).
+            this.statusIsland.report('delta-sync', {
+                state: 'success',
+                label: current.label || { key: 'sync.deltaSync', fallback: 'Delta sync' },
+                text: current.text,
+                settle: this._deltaSyncSettle(peers),
+            });
+            return;
+        }
+        this.statusIsland.report('delta-sync', {
+            ...entry,
+            label: { key: 'sync.deltaSync', fallback: 'Delta sync' },
+        });
+    }
+
+    /** The island entry for the delta-sync peers, in order of what a reader needs first. */
+    _deltaSyncIslandEntry(peers, disabled) {
+        const failed = peers.find((peer) => peer.health === 'error');
+        if (failed) {
+            // No dismiss: the next poll would report the same error again a few seconds
+            // later, so closing it would only look like it worked (#2003).
+            return {
+                state: 'error',
+                text: {
+                    key: 'sync.deltaSync.failed',
+                    fallback: 'Delta sync failed with {peer}',
+                    vars: { peer: failed.peer_id },
+                },
+            };
+        }
+        // Peers configured but the schedule off: no cycle is coming, so "Pending" would
+        // wait for something that never runs.
+        if (disabled) {
+            return { state: 'ready', text: { key: 'sync.status.disabled', fallback: 'Disabled' } };
+        }
+        if (peers.some((peer) => peer.health === 'syncing')) {
+            return { state: 'ready', text: { key: 'sync.status.syncing', fallback: 'Syncing' } };
+        }
+        if (peers.some((peer) => peer.health === 'incomplete')) {
+            return { state: 'ready', text: { key: 'sync.status.incomplete', fallback: 'Incomplete' } };
+        }
+        // A peer that has not finished a cycle yet is not "synced".
+        if (peers.every((peer) => peer.last_cycle_at)) {
+            return { state: 'ready', text: { key: 'sync.status.synced', fallback: 'Synced' } };
+        }
+        return { state: 'ready', text: { key: 'sync.status.pending', fallback: 'Pending' } };
+    }
+
+    /**
      * Check hybrid backend sync status
      */
-    async checkSyncStatus() {
-        // Skip UI updates during force sync to prevent periodic polling from overwriting the syncing state
-        if (this._isForceSyncing) {
+    async checkSyncStatus(force = false) {
+        // Skip UI updates during force sync to prevent periodic polling from overwriting the syncing state.
+        // An explicit pause/resume must still refresh the row while the force request is in flight.
+        if (this._isForceSyncing && !force) {
             return;
         }
 
         try {
             const syncStatus = await this.apiCall('/sync/status');
-
-            // Get compact sync control element
-            const syncControl = document.getElementById('syncControl');
-            if (!syncControl) {
-                console.warn('Sync control element not found');
-                return;
-            }
-
-            if (!syncStatus.is_hybrid) {
-                syncControl.style.display = 'none';
-                return;
-            }
-
-            // Show sync control for hybrid mode
-            syncControl.style.display = 'block';
-
-            // Update sync status UI elements
-            const statusText = document.getElementById('syncStatusText');
-            const syncProgress = document.getElementById('syncProgress');
-            const pauseButton = document.getElementById('pauseSyncButton');
-            const resumeButton = document.getElementById('resumeSyncButton');
-            const syncButton = document.getElementById('forceSyncButton');
-
-            // Update pause/resume button visibility based on running state
-            const isPaused = syncStatus.is_paused || !syncStatus.is_running;
-
-            // Attach event listeners if not already attached
-            if (pauseButton && !pauseButton._listenerAttached) {
-                pauseButton.addEventListener('click', () => {
-                    this.pauseSync();
-                });
-                pauseButton._listenerAttached = true;
-            }
-            if (resumeButton && !resumeButton._listenerAttached) {
-                resumeButton.addEventListener('click', () => {
-                    this.resumeSync();
-                });
-                resumeButton._listenerAttached = true;
-            }
-            if (syncButton && !syncButton._listenerAttached) {
-                syncButton.addEventListener('click', () => {
-                    this.forceSync();
-                });
-                syncButton._listenerAttached = true;
-            }
-
-            if (pauseButton) {
-                pauseButton.style.display = isPaused ? 'none' : 'flex';
-            }
-            if (resumeButton) {
-                resumeButton.style.display = isPaused ? 'flex' : 'none';
-            }
-
-            // Determine status and update UI (dot color is handled by CSS classes)
-            if (isPaused) {
-                statusText.textContent = 'Paused';
-                syncProgress.textContent = '';
-                syncControl.className = 'sync-control-compact paused';
-                if (syncButton) syncButton.disabled = true;
-            } else if (syncStatus.status === 'syncing') {
-                statusText.textContent = 'Syncing';
-                syncProgress.textContent = syncStatus.operations_pending > 0 ? `${syncStatus.operations_pending} pending` : '';
-                syncControl.className = 'sync-control-compact syncing';
-                if (syncButton) syncButton.disabled = true;
-            } else if (syncStatus.status === 'pending') {
-                statusText.textContent = 'Pending';
-                syncProgress.textContent = `${syncStatus.operations_pending} ops`;
-                syncControl.className = 'sync-control-compact pending';
-                if (syncButton) syncButton.disabled = false;
-            } else if (syncStatus.status === 'error') {
-                statusText.textContent = 'Error';
-                syncProgress.textContent = `${syncStatus.operations_failed} failed`;
-                syncControl.className = 'sync-control-compact error';
-                if (syncButton) syncButton.disabled = false;
-            } else {
-                // synced status
-                statusText.textContent = 'Synced';
-                syncProgress.textContent = '';
-                syncControl.className = 'sync-control-compact synced';
-                if (syncButton) syncButton.disabled = false;
-            }
-
+            this.updateDeltaSyncStatus(syncStatus.delta_sync);
+            this._reportDeltaSyncStatus(syncStatus.delta_sync);
+            this._reportSyncStatus(syncStatus);
+            // The SSE progress handler rides on this to keep its pause action current.
+            this._lastSyncStatus = syncStatus;
         } catch (error) {
+            this._stopSyncCountdown();
             console.error('Error checking sync status:', error);
-            // Hide sync control on error (likely not hybrid mode)
-            const syncControl = document.getElementById('syncControl');
-            if (syncControl) syncControl.style.display = 'none';
+            const deltaControl = document.getElementById('deltaSyncControl');
+            if (deltaControl && deltaControl.style.display !== 'none') {
+                deltaControl.className = 'sync-control-compact delta-sync-control error';
+                document.getElementById('deltaSyncStatus').textContent = this.t('sync.statusUnavailable', 'Status unavailable');
+            }
+
         }
     }
 
     /**
      * Format time delta in human readable format
      */
+    updateDeltaSyncStatus(delta) {
+        this._stopSyncCountdown();
+        const panel = document.getElementById('deltaSyncControl');
+        if (!panel) return;
+        panel.style.display = delta?.configured ? 'block' : 'none';
+        if (!delta?.configured) return;
+        const state = delta.status || 'disabled';
+        panel.className = `sync-control-compact delta-sync-control ${state === 'disabled' ? 'paused' : state}`;
+        document.getElementById('deltaSyncStatus').textContent = this.t(`sync.status.${state}`, state.charAt(0).toUpperCase() + state.slice(1));
+        const next = delta.next_run_at ? new Date(delta.next_run_at) : null;
+        const cadence = this.formatDuration(delta.interval_seconds);
+        document.getElementById('deltaSyncSchedule').textContent = delta.enabled
+            ? this.t('sync.scheduleEveryNext', 'Every {interval} · Next: {time}', { interval: cadence, time: next ? next.toLocaleTimeString() : this.t('sync.notScheduled', 'not scheduled') })
+            : this.t('sync.automaticDisabled', 'Automatic sync disabled · Schedule: {schedule}', { schedule: delta.schedule });
+        if (delta.enabled && delta.next_run_at) {
+            this._startSyncCountdown(delta.next_run_at, this.t('sync.every', 'Every {interval} · ', { interval: cadence }));
+        }
+        const container = document.getElementById('deltaSyncPeers');
+        // Keep the disclosure open across live refreshes, including keyboard focus.
+        const openPeers = new Set([...container.querySelectorAll('details[open]')]
+            .map(details => details.dataset.peerId));
+        const focusedPeer = document.activeElement?.closest('details')?.dataset.peerId;
+        container.replaceChildren();
+        const text = (parent, tag, value, className, i18nKey) => {
+            const el = document.createElement(tag);
+            if (className) el.className = className;
+            // Static labels carry their key so applyTranslations() re-translates
+            // them after a language switch (#1806); dynamic values do not.
+            if (i18nKey) el.dataset.i18n = i18nKey;
+            el.textContent = value;
+            parent.appendChild(el);
+            return el;
+        };
+        const peers = delta.peers || [];
+        if (!peers.length) text(container, 'p', this.t('sync.noPeers', 'No peers configured'), 'delta-sync-meta', 'sync.noPeers');
+        for (const peer of peers) {
+            const row = document.createElement('div');
+            row.className = 'delta-sync-peer';
+            const heading = document.createElement('div');
+            heading.className = 'delta-sync-peer-heading';
+            row.appendChild(heading);
+            text(heading, 'span', peer.peer_id, 'delta-sync-destination');
+            if (peers.length > 1) {
+                text(heading, 'span', peer.health || peer.status, 'delta-sync-meta');
+            }
+            text(row, 'p', peer.url || this.t('sync.urlNotConfigured', 'URL not configured'), 'delta-sync-url');
+
+            const metrics = document.createElement('dl');
+            metrics.className = 'delta-sync-metrics';
+            row.appendChild(metrics);
+            const metric = (label, value, note, labelKey) => {
+                const group = document.createElement('div');
+                text(group, 'dt', label, undefined, labelKey);
+                const result = text(group, 'dd', value);
+                text(result, 'span', note, 'delta-sync-meta');
+                metrics.appendChild(group);
+            };
+            metric(this.t('sync.pull', 'Pull'), peer.pull ? String(peer.pull.received ?? this.t('sync.unknown', 'Unknown')) : '—',
+                peer.pull ? this.t('sync.pullReceived', 'received · {count} applied', { count: peer.pull.applied }) : this.t('sync.noCycleYet', 'No cycle yet'), 'sync.pull');
+            metric(this.t('sync.push', 'Push'), peer.push ? String(peer.push.pushed) : '—',
+                peer.push ? this.t('sync.pushSent', 'sent to peer') : this.t('sync.noCycleYet', 'No cycle yet'), 'sync.push');
+
+            const completed = peer.last_cycle_at ? new Date(peer.last_cycle_at) : null;
+            const lastCycle = text(row, 'p', completed
+                ? this.t('sync.lastCycle', 'Last cycle {time}', { time: this.formatTimeDelta(Math.max(0, Math.floor((Date.now() - completed.getTime()) / 1000))) })
+                : peer.cycle_status === 'syncing' ? this.t('sync.status.syncing', 'Syncing…') : this.t('sync.waitingFirstCycle', 'Waiting for first cycle'), 'delta-sync-meta');
+            if (completed) lastCycle.title = completed.toLocaleString();
+            if (peer.last_error || ['error', 'incompatible', 'unavailable'].includes(peer.status)) {
+                text(row, 'p', peer.last_error || peer.message, 'delta-sync-error');
+            }
+
+            const details = document.createElement('details');
+            details.className = 'delta-sync-details';
+            details.dataset.peerId = peer.peer_id;
+            details.open = openPeers.has(peer.peer_id);
+            const summary = text(details, 'summary', this.t('sync.details', 'Sync details'), undefined, 'sync.details');
+            const diagnostics = document.createElement('dl');
+            for (const [labelKey, label, value] of [
+                ['sync.pullCursor', this.t('sync.pullCursor', 'Pull cursor'), peer.pull?.cursor ?? this.t('sync.notAvailable', 'Not available')],
+                ['sync.pushCursor', this.t('sync.pushCursor', 'Push cursor'), peer.push?.cursor ?? this.t('sync.notAvailable', 'Not available')],
+                ['sync.backlog', this.t('sync.backlog', 'Backlog'), peer.backlog ?? this.t('sync.unknown', 'Unknown')]
+            ]) {
+                const group = document.createElement('div');
+                text(group, 'dt', label, undefined, labelKey);
+                text(group, 'dd', String(value));
+                diagnostics.appendChild(group);
+            }
+            details.appendChild(diagnostics);
+            row.appendChild(details);
+            container.appendChild(row);
+            if (focusedPeer === peer.peer_id) summary.focus({ preventScroll: true });
+        }
+    }
+
+    /**
+     * A duration in its largest whole unit: "45s", "5m", "3h", "2d". The sync
+     * cadence shows it on its own; formatTimeDelta() wraps it in "{time} ago".
+     */
+    formatDuration(seconds) {
+        if (seconds < 60) return this.t('time.seconds', '{count}s', { count: seconds });
+        if (seconds < 3600) return this.t('time.minutes', '{count}m', { count: Math.floor(seconds / 60) });
+        if (seconds < 86400) return this.t('time.hours', '{count}h', { count: Math.floor(seconds / 3600) });
+        return this.t('time.days', '{count}d', { count: Math.floor(seconds / 86400) });
+    }
+
     formatTimeDelta(seconds) {
-        if (seconds < 60) return `${seconds}s ago`;
-        if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
-        if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
-        return `${Math.floor(seconds / 86400)}d ago`;
+        return this.t('time.ago', '{time} ago', { time: this.formatDuration(seconds) });
+    }
+
+    /**
+     * Format a time remaining as "Next sync in Xh XXm / Xm XXs / Xs" (issue #1557).
+     */
+    _formatSyncIn(remainingMs) {
+        const total = Math.max(0, Math.round(remainingMs / 1000));
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        if (h > 0) return this.t('sync.nextSyncInHm', 'Next sync in {hours}h {minutes}m', { hours: h, minutes: String(m).padStart(2, '0') });
+        if (m > 0) return this.t('sync.nextSyncInMs', 'Next sync in {minutes}m {seconds}s', { minutes: m, seconds: String(s).padStart(2, '0') });
+        return this.t('sync.nextSyncInS', 'Next sync in {seconds}s', { seconds: s });
+    }
+
+    /**
+     * Show a live "next sync" countdown anchored to the server-provided
+     * next_run_at of the scheduled delta-sync job (issue #1557).
+     *
+     * Anchoring on an absolute timestamp keeps the countdown accurate across
+     * throttled intervals/interrupted tabs; the 10s checkSyncStatus poll
+     * re-arms it with any schedule change (misfires, manual cycles).
+     */
+    _startSyncCountdown(nextRunAt, prefix = '') {
+        const nextAt = new Date(nextRunAt).getTime();
+        const progressEl = document.getElementById('deltaSyncSchedule');
+        this._stopSyncCountdown();
+        if (!progressEl) return;
+        if (!nextRunAt || Number.isNaN(nextAt)) {
+            progressEl.textContent = this.t('sync.schedulePaused', 'Schedule paused');
+            return;
+        }
+
+        const render = () => {
+            const remainingMs = nextAt - Date.now();
+            if (remainingMs <= 0) {
+                // A due timestamp does not prove that a cycle is running.
+                // The next status response supplies the next scheduled run.
+                progressEl.textContent = prefix + this.t('sync.scheduledDue', 'Scheduled sync due');
+                this._stopSyncCountdown();
+                return;
+            }
+            progressEl.textContent = prefix + this._formatSyncIn(remainingMs);
+        };
+        this._syncCountdownInterval = setInterval(render, 1000);
+        render();
+    }
+
+    _stopSyncCountdown() {
+        if (this._syncCountdownInterval) {
+            clearInterval(this._syncCountdownInterval);
+            this._syncCountdownInterval = null;
+        }
     }
 
     /**
@@ -1801,17 +2573,6 @@ class MemoryDashboard {
             if (result.success) {
                 this.showToast(this.t('toast.syncPaused', 'Sync paused'), 'success');
 
-                // Update UI immediately using API response data
-                const pauseButton = document.getElementById('pauseSyncButton');
-                const resumeButton = document.getElementById('resumeSyncButton');
-                const statusText = document.getElementById('syncStatusText');
-                const syncControl = document.getElementById('syncControl');
-
-                if (pauseButton) pauseButton.style.display = 'none';
-                if (resumeButton) resumeButton.style.display = 'flex';
-                if (statusText) statusText.textContent = 'Paused';
-                if (syncControl) syncControl.className = 'sync-control-compact paused';
-
                 // Small delay to allow backend state to propagate before checking status
                 await new Promise(resolve => setTimeout(resolve, 200));
             } else {
@@ -1820,7 +2581,7 @@ class MemoryDashboard {
                     'error'
                 );
             }
-            await this.checkSyncStatus();
+            await this.checkSyncStatus(true);
         } catch (error) {
             console.error('Error pausing sync:', error);
             this.showToast(this.t('toast.syncPauseFail', 'Failed to pause sync'), 'error');
@@ -1836,17 +2597,6 @@ class MemoryDashboard {
             if (result.success) {
                 this.showToast(this.t('toast.syncResumed', 'Sync resumed'), 'success');
 
-                // Update UI immediately using API response data
-                const pauseButton = document.getElementById('pauseSyncButton');
-                const resumeButton = document.getElementById('resumeSyncButton');
-                const statusText = document.getElementById('syncStatusText');
-                const syncControl = document.getElementById('syncControl');
-
-                if (pauseButton) pauseButton.style.display = 'flex';
-                if (resumeButton) resumeButton.style.display = 'none';
-                if (statusText) statusText.textContent = 'Synced';
-                if (syncControl) syncControl.className = 'sync-control-compact synced';
-
                 // Small delay to allow backend state to propagate before checking status
                 await new Promise(resolve => setTimeout(resolve, 200));
             } else {
@@ -1855,7 +2605,7 @@ class MemoryDashboard {
                     'error'
                 );
             }
-            await this.checkSyncStatus();
+            await this.checkSyncStatus(true);
         } catch (error) {
             console.error('Error resuming sync:', error);
             this.showToast(this.t('toast.syncResumeFail', 'Failed to resume sync'), 'error');
@@ -1875,18 +2625,18 @@ class MemoryDashboard {
             const nextBackup = document.getElementById('settingsNextBackup');
 
             if (!backupStatus.enabled) {
-                if (lastBackup) lastBackup.textContent = 'Backups disabled';
+                this.setTranslatedText(lastBackup, 'modal.settings.backup.disabled', 'Backups disabled');
                 if (backupCount) backupCount.textContent = '-';
-                if (nextBackup) nextBackup.textContent = '-';
+                this.setValueText(nextBackup, '-');
                 return;
             }
 
-            // Update last backup time
+            // Update last backup time. formatTimeDelta() already says "ago".
             if (lastBackup) {
                 if (backupStatus.time_since_last_seconds) {
-                    lastBackup.textContent = this.formatTimeDelta(Math.floor(backupStatus.time_since_last_seconds)) + ' ago';
+                    this.setValueText(lastBackup, this.formatTimeDelta(Math.floor(backupStatus.time_since_last_seconds)));
                 } else {
-                    lastBackup.textContent = 'Never';
+                    this.setTranslatedText(lastBackup, 'modal.settings.never', 'Never');
                 }
             }
 
@@ -1899,9 +2649,11 @@ class MemoryDashboard {
             // Update next scheduled backup
             if (nextBackup && backupStatus.next_backup_at) {
                 const nextDate = new Date(backupStatus.next_backup_at);
-                nextBackup.textContent = nextDate.toLocaleString();
-            } else if (nextBackup) {
-                nextBackup.textContent = backupStatus.scheduler_running ? 'Scheduled' : 'Not scheduled';
+                this.setValueText(nextBackup, nextDate.toLocaleString());
+            } else if (backupStatus.scheduler_running) {
+                this.setTranslatedText(nextBackup, 'modal.settings.backup.scheduled', 'Scheduled');
+            } else {
+                this.setTranslatedText(nextBackup, 'modal.settings.backup.notScheduled', 'Not scheduled');
             }
 
         } catch (error) {
@@ -1912,35 +2664,71 @@ class MemoryDashboard {
     /**
      * Create a backup manually
      */
+    /** Report one backup run to the status island as the "Backup" source. */
+    _reportBackup(entry) {
+        this._reportOperation('backup', { ...entry, label: { key: 'island.source.backup', fallback: 'Backup' } });
+    }
+
     async createBackup() {
+        this._clearOperationError('backup');
         const backupButton = document.getElementById('backupNowButton');
         if (backupButton) backupButton.disabled = true;
 
+        // The run reports to the header's status island, which the Settings modal
+        // covers (modal-overlay sits above the header): close the modal first so
+        // progress, the result and the retry action stay visible.
+        this._revealOperationStatus();
+
+        // The request answers only when the backup is written; until then the island
+        // shows the run as busy without a percentage (the server sends no progress).
+        this._reportBackup({
+            state: 'busy',
+            text: { key: 'toast.backupCreating', fallback: 'Creating backup...' },
+            progress: 'unknown',
+        });
+
+        const retry = {
+            id: 'retry',
+            label: { key: 'island.action.retry', fallback: 'Retry' },
+            run: () => this.createBackup(),
+        };
+
         try {
-            this.showToast(this.t('toast.backupCreating', 'Creating backup...'), 'info');
             const result = await this.apiCall('/backup/now', 'POST');
 
             if (result.success) {
                 const sizeMB = (result.size_bytes / 1024 / 1024).toFixed(2);
-                this.showToast(
-                    this.t('toast.backupCreated', 'Backup created: {name} ({size} MB)', {
-                        name: result.filename,
-                        size: sizeMB
-                    }),
-                    'success'
-                );
+                this._reportBackup({
+                    state: 'success',
+                    text: {
+                        key: 'toast.backupCreated',
+                        fallback: 'Backup created: {name} ({size} MB)',
+                        vars: { name: result.filename, size: sizeMB },
+                    },
+                });
             } else {
-                this.showToast(
-                    this.t('toast.backupFailedWithReason', 'Backup failed: {reason}', { reason: result.error }),
-                    'error'
-                );
+                this._reportBackup({
+                    state: 'error',
+                    text: {
+                        key: 'toast.backupFailedWithReason',
+                        fallback: 'Backup failed: {reason}',
+                        vars: { reason: result.error },
+                    },
+                    dismissible: true,
+                    actions: [retry],
+                });
             }
 
             await this.checkBackupStatus();
 
         } catch (error) {
             console.error('Error creating backup:', error);
-            this.showToast(this.t('toast.backupFailed', 'Failed to create backup'), 'error');
+            this._reportBackup({
+                state: 'error',
+                text: { key: 'toast.backupFailed', fallback: 'Failed to create backup' },
+                dismissible: true,
+                actions: [retry],
+            });
         } finally {
             if (backupButton) backupButton.disabled = false;
         }
@@ -1956,7 +2744,7 @@ class MemoryDashboard {
         // Show loading state
         const listEl = document.getElementById('backupsList');
         const summaryEl = document.getElementById('backupsSummary');
-        if (listEl) listEl.innerHTML = '<p class="loading-text">Loading backups...</p>';
+        if (listEl) listEl.innerHTML = this.staticTextHtml('p', 'loading-text', 'modal.backups.loading', 'Loading backups...');
         if (summaryEl) summaryEl.innerHTML = '';
 
         this.openModal(modal);
@@ -1982,9 +2770,16 @@ class MemoryDashboard {
             const totalSizeMB = (totalSizeBytes / 1024 / 1024).toFixed(2);
             const backupDir = status?.backup_directory || '';
 
-            // Render summary
+            // Render summary. The values are inserted as HTML after the
+            // translated sentence is escaped, so they keep their <strong>.
             if (summaryEl) {
-                let html = `<strong>${totalCount}</strong> backup${totalCount !== 1 ? 's' : ''} &middot; <strong>${totalSizeMB} MB</strong> total`;
+                const sentence = totalCount === 1
+                    ? this.t('modal.backups.summaryOne', '{count} backup · {size} total')
+                    : this.t('modal.backups.summaryMany', '{count} backups · {size} total');
+                let html = this.replacePlaceholders(this.escapeHtml(sentence), {
+                    count: `<strong>${this.escapeHtml(totalCount)}</strong>`,
+                    size: `<strong>${this.escapeHtml(totalSizeMB)} MB</strong>`
+                });
                 if (backupDir) {
                     html += `<br><span class="backup-directory-path">${this.escapeHtml(backupDir)}</span>`;
                 }
@@ -1993,15 +2788,22 @@ class MemoryDashboard {
 
             // Render backup list
             if (backups.length === 0) {
-                listEl.innerHTML = '<p class="loading-text">No backups found. Create one using "Create Backup Now".</p>';
+                const empty = this.t('modal.backups.empty', 'No backups found. Create one using "{button}".', {
+                    button: this.t('modal.settings.backupNow', 'Create Backup Now')
+                });
+                listEl.innerHTML = `<p class="loading-text">${this.escapeHtml(empty)}</p>`;
                 return;
             }
 
             listEl.innerHTML = backups.map(backup => {
                 const sizeMB = (backup.size_bytes / 1024 / 1024).toFixed(2);
-                const createdDate = backup.created_at ? new Date(backup.created_at).toLocaleString() : 'Unknown';
+                const createdDate = backup.created_at
+                    ? new Date(backup.created_at).toLocaleString()
+                    : this.t('modal.backups.unknownDate', 'Unknown');
                 const ageDays = backup.age_days != null ? backup.age_days : '?';
-                const ageLabel = ageDays === 1 ? '1 day ago' : `${ageDays} days ago`;
+                const ageLabel = ageDays === 1
+                    ? this.t('modal.backups.ageOne', '1 day ago')
+                    : this.t('modal.backups.ageDays', '{days} days ago', { days: ageDays });
 
                 return `
                     <div class="backup-item">
@@ -2009,7 +2811,7 @@ class MemoryDashboard {
                         <div class="backup-meta">
                             <span>${sizeMB} MB</span>
                             <span>${this.escapeHtml(createdDate)}</span>
-                            <span>${ageLabel}</span>
+                            <span>${this.escapeHtml(ageLabel)}</span>
                         </div>
                     </div>
                 `;
@@ -2017,7 +2819,7 @@ class MemoryDashboard {
 
         } catch (error) {
             console.error('Error loading backups list:', error);
-            listEl.innerHTML = '<p class="loading-text" style="color: var(--error);">Failed to load backups.</p>';
+            listEl.innerHTML = this.staticTextHtml('p', 'loading-text', 'modal.backups.loadFailed', 'Failed to load backups.', 'color: var(--error);');
         }
     }
 
@@ -2029,6 +2831,13 @@ class MemoryDashboard {
         if (this._syncMonitorInterval) {
             clearInterval(this._syncMonitorInterval);
         }
+        // Recover missed SSE events and writes from clients without notifications.
+        clearInterval(this._dashboardRefreshInterval);
+        this._dashboardRefreshInterval = setInterval(() => {
+            if (this.currentView === 'dashboard' && !document.hidden) {
+                this._scheduleDashboardRefresh(1000);
+            }
+        }, 30000);
         // Check sync status every 10 seconds
         this._syncMonitorInterval = setInterval(() => {
             this.checkSyncStatus();
@@ -2039,29 +2848,26 @@ class MemoryDashboard {
      * Manually force sync to Cloudflare
      */
     async forceSync() {
-        const syncButton = document.getElementById('forceSyncButton');
-        const originalText = syncButton.innerHTML;
+        // One force request at a time: a second one would repeat the work, and
+        // whichever finished first would clear the flag under the other.
+        if (this._isForceSyncing) return;
+        // Also keeps periodic polling from overwriting the row during the request.
+        this._isForceSyncing = true;
+        this._clearOperationError('sync-request');
 
         try {
             // Check if sync was paused before force sync
             const statusBefore = await this.apiCall('/sync/status');
             const wasPaused = statusBefore.is_paused;
 
-            // Set flag to prevent periodic polling from overwriting UI during force sync
-            this._isForceSyncing = true;
-
-            // Disable button and show loading state (just egg timer, no text - widget shows "Syncing")
-            syncButton.disabled = true;
-            syncButton.innerHTML = '<span class="sync-button-icon">⏳</span>';
-
-            // IMMEDIATELY update sync control widget to show syncing state
-            const statusText = document.getElementById('syncStatusText');
-            const syncProgress = document.getElementById('syncProgress');
-            const syncControl = document.getElementById('syncControl');
-
-            if (statusText) statusText.textContent = 'Syncing';
-            if (syncProgress) syncProgress.textContent = statusBefore.operations_pending > 0 ? `${statusBefore.operations_pending} pending` : '';
-            if (syncControl) syncControl.className = 'sync-control-compact syncing';
+            // The island owns the feedback now: show the run at once, since a force
+            // sync may finish without a single SSE progress event.
+            this._reportSync({
+                state: 'busy',
+                text: { key: 'sync.status.syncing', fallback: 'Syncing' },
+                progress: 'unknown',
+                actions: [this._syncPauseAction()],
+            });
 
             // Show toast when sync starts
             this.showToast(this.t('toast.syncStarting', 'Starting sync...'), 'info');
@@ -2087,25 +2893,23 @@ class MemoryDashboard {
                     await this.apiCall('/sync/pause', 'POST');
                 }
             } else {
-                this.showToast(
-                    this.t('toast.syncFailedWithReason', 'Sync failed: {reason}', { reason: result.message }),
-                    'error'
+                this._reportOperationError(
+                    'sync-request',
+                    { key: 'toast.syncFailedWithReason', fallback: 'Sync failed: {reason}', vars: { reason: result.message } },
+                    { key: 'island.source.sync', fallback: 'Cloud sync' }
                 );
             }
 
         } catch (error) {
             console.error('Error forcing sync:', error);
-            this.showToast(
-                this.t('toast.syncForceFailed', 'Failed to force sync: {reason}', { reason: error.message }),
-                'error'
+            this._reportOperationError(
+                'sync-request',
+                { key: 'toast.syncForceFailed', fallback: 'Failed to force sync: {reason}', vars: { reason: error.message } },
+                { key: 'island.source.sync', fallback: 'Cloud sync' }
             );
         } finally {
             // Clear flag to allow periodic polling to resume
             this._isForceSyncing = false;
-
-            // Re-enable button
-            syncButton.disabled = false;
-            syncButton.innerHTML = originalText;
 
             // Refresh sync status immediately
             await this.checkSyncStatus();
@@ -2123,7 +2927,7 @@ class MemoryDashboard {
         taggedContainer.style.display = 'none';
 
         if (!this.tags || this.tags.length === 0) {
-            container.innerHTML = '<p class="text-neutral-600">No tags found. Start adding tags to your memories to see them here.</p>';
+            container.innerHTML = `<p class="text-neutral-600" data-i18n="browse.noTags">${this.escapeHtml(this.t('browse.noTags', 'No tags found. Start adding tags to your memories to see them here.'))}</p>`;
             return;
         }
 
@@ -2194,30 +2998,18 @@ class MemoryDashboard {
     }
 
     /**
-     * Get time-of-day emoji icon based on timestamp
+     * Render a local time-of-day cue alongside the clock time for a timestamp
      * @param {number} timestamp - Unix timestamp in seconds
-     * @returns {string} HTML with emoji + tooltip
+     * @returns {string} HTML span with the time-of-day icon and clock time
      */
     renderTimeIcon(timestamp) {
         if (!timestamp) return '';
 
         const date = new Date(timestamp * 1000);
-        const hour = date.getHours(); // Local timezone
-        const segment = Math.floor(hour / 3); // 0-7
-
+        const segment = Math.floor(date.getHours() / 3);
         const icons = ['🌙', '🌅', '☕', '💻', '🍽️', '⛅', '🍷', '🛏️'];
-        const labels = [
-            'Late Night',    // 00-03
-            'Early Morning', // 03-06
-            'Morning',       // 06-09
-            'Late Morning',  // 09-12
-            'Afternoon',     // 12-15
-            'Late Afternoon',// 15-18
-            'Evening',       // 18-21
-            'Night'          // 21-24
-        ];
-
-        return `<span class="time-icon" title="${labels[segment]}">${icons[segment]}</span>`;
+        const time = date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        return `<span class="time-icon"><span aria-hidden="true">${icons[segment]}</span> ${time}</span>`;
     }
 
     /**
@@ -2293,7 +3085,7 @@ class MemoryDashboard {
      */
     renderMemoriesInContainer(memories, container) {
         if (!memories || memories.length === 0) {
-            container.innerHTML = '<p class="empty-state">No memories found with this tag.</p>';
+            container.innerHTML = `<p class="empty-state" data-i18n="browse.noTaggedMemories">${this.escapeHtml(this.t('browse.noTaggedMemories', 'No memories found with this tag.'))}</p>`;
             return;
         }
 
@@ -2316,7 +3108,7 @@ class MemoryDashboard {
     /**
      * Switch between different views
      */
-    switchView(viewName) {
+    switchView(viewName, { updateUrl = true } = {}) {
         // Update navigation active state (if navigation exists)
         document.querySelectorAll('.nav-item').forEach(item => {
             item.classList.remove('active');
@@ -2336,9 +3128,52 @@ class MemoryDashboard {
         if (targetView) {
             targetView.classList.add('active');
             this.currentView = viewName;
+            if (updateUrl) {
+                this.setViewUrl(viewName);
+            }
+
+            // Opening the Manage tab always starts on its first sub-tab (#1973)
+            if (viewName === 'manage') {
+                this.switchManageTab('manageTabBulk');
+            }
 
             // Load view-specific data
             this.loadViewData(viewName);
+        }
+    }
+
+    /**
+     * Section named by the URL hash (#search, #browse, ...), or null when the
+     * hash is empty or does not name a section (#2166).
+     */
+    getViewFromUrl() {
+        const view = window.location.hash.slice(1);
+        // Section ids are plain words; anything else is not ours (and must not
+        // reach the selector below).
+        if (!/^[A-Za-z]+$/.test(view)) return null;
+        const navItem = document.querySelector(`.nav-item[data-view="${view}"]`);
+        return navItem && document.getElementById(`${view}View`) ? view : null;
+    }
+
+    /**
+     * Record the active section in the address so refresh, Back/Forward and
+     * pasted links reopen it. The dashboard is the default, so it has no hash.
+     */
+    setViewUrl(viewName) {
+        const hash = viewName === 'dashboard' ? '' : `#${viewName}`;
+        if (window.location.hash === hash) return;
+        const url = new URL(window.location.href);
+        url.hash = hash;
+        history.pushState({ view: viewName }, '', url.toString());
+    }
+
+    /**
+     * Open the section named in the address, if any (page load and sign-in).
+     */
+    restoreViewFromUrl() {
+        const view = this.getViewFromUrl();
+        if (view && view !== this.currentView) {
+            this.switchView(view, { updateUrl: false });
         }
     }
 
@@ -2396,7 +3231,6 @@ class MemoryDashboard {
         if (!query.trim()) return;
 
         this.switchView('search');
-        this.setLoading(true);
 
         try {
             const results = await this.searchMemories(query);
@@ -2406,8 +3240,6 @@ class MemoryDashboard {
         } catch (error) {
             console.error('Search error:', error);
             this.showToast(this.t('toast.searchFailed', 'Search failed'), 'error');
-        } finally {
-            this.setLoading(false);
         }
     }
 
@@ -2455,6 +3287,11 @@ class MemoryDashboard {
         const dateFilter = document.getElementById('dateFilter')?.value;
         const typeFilter = document.getElementById('typeFilter')?.value;
         const query = document.getElementById('quickSearch')?.value?.trim() || '';
+
+        // A newer filter search or Clear All makes this one outdated: it must
+        // stop paging and must not replace what the newer one shows.
+        const searchId = this.filterSearchId = (this.filterSearchId || 0) + 1;
+        const isCurrent = () => searchId === this.filterSearchId;
 
         // Add loading state
         const applyBtn = document.getElementById('applyFiltersBtn');
@@ -2529,29 +3366,41 @@ class MemoryDashboard {
             }
             // Priority 4: Type-only filter
             else if (typeFilter && typeFilter.trim()) {
-                const allMemoriesResponse = await this.apiCall('/memories?page=1&page_size=1000');
-                if (allMemoriesResponse.memories) {
-                    results = allMemoriesResponse.memories
-                        .filter(memory => (memory.memory_type || 'note') === typeFilter)
-                        .map(memory => ({ memory, similarity: 1.0 }));
+                // Let the server filter by type and page through the result:
+                // GET /memories caps page_size at 100 (#1971).
+                const pageSize = 100;
+                const memoryType = encodeURIComponent(typeFilter);
+                let page = 1;
+                let hasMore = true;
+                while (hasMore) {
+                    if (!isCurrent()) return;
+                    const response = await this.apiCall(
+                        `/memories?page=${page}&page_size=${pageSize}&memory_type=${memoryType}`
+                    );
+                    const memories = response.memories || [];
+                    results.push(...memories.map(memory => ({ memory, similarity: 1.0 })));
+                    hasMore = Boolean(response.has_more) && memories.length > 0;
+                    page++;
                 }
             } else {
                 // No filters, clear results
                 results = [];
             }
 
+            if (!isCurrent()) return;
             this.searchResults = results;
             this.renderSearchResults(results);
             this.updateResultsCount(results.length);
             this.updateActiveFilters();
 
         } catch (error) {
+            if (!isCurrent()) return;
             console.error('Filter search error:', error);
             this.showToast(this.t('toast.filterSearchFailed', 'Filter search failed'), 'error');
         } finally {
-            // Remove loading state
+            // Remove loading state, unless a newer search owns it now
             const applyBtn = document.getElementById('applyFiltersBtn');
-            if (applyBtn) {
+            if (applyBtn && isCurrent()) {
                 applyBtn.classList.remove('loading');
                 applyBtn.disabled = false;
             }
@@ -2617,8 +3466,8 @@ class MemoryDashboard {
         const saveBtn = document.getElementById('saveMemoryBtn');
 
         // Reset modal title and button text
-        title.textContent = 'Add New Memory';
-        saveBtn.textContent = 'Save Memory';
+        this.setTranslatedText(title, 'modal.addMemory.title', 'Add New Memory');
+        this.setTranslatedText(saveBtn, 'modal.addMemory.save', 'Save Memory');
 
         // Clear form
         document.getElementById('addMemoryForm').reset();
@@ -2657,57 +3506,26 @@ class MemoryDashboard {
             let successMessage;
 
             if (this.editingMemory) {
-                // Smart update: check if only metadata changed vs content changes
                 const originalContentHash = this.editingMemory.content_hash;
-                const contentChanged = this.editingMemory.content !== payload.content;
-
-
-                if (!contentChanged) {
-                    // Only metadata (tags, type, metadata) changed - use PUT endpoint
-                    const updatePayload = {
-                        tags: payload.tags,
-                        memory_type: payload.memory_type,
-                        metadata: payload.metadata
-                    };
-
-                    response = await this.apiCall(`/memories/${originalContentHash}`, 'PUT', updatePayload);
-                    successMessage = 'Memory updated successfully';
-                } else {
-                    // Content changed - use create-delete approach (but with proper error handling)
-
-                    try {
-                        // Step 1: Create updated memory first
-                        response = await this.apiCall('/memories', 'POST', payload);
-
-                        // CRITICAL: Only proceed with deletion if creation actually succeeded
-                        if (response.success) {
-                            successMessage = 'Memory updated successfully';
-
-                            try {
-                                // Step 2: Delete original memory (only after successful creation)
-                                const deleteResponse = await this.apiCall(`/memories/${originalContentHash}`, 'DELETE');
-                            } catch (deleteError) {
-                                console.error('Failed to delete original memory after creating new version:', deleteError);
-                                this.showToast(
-                                    this.t('toast.duplicateMemoryWarning', 'Memory updated, but original version still exists. You may need to manually delete the duplicate.'),
-                                    'warning'
-                                );
-                            }
-                        } else {
-                            // Creation failed - do NOT delete original memory
-                            console.error('Creation failed:', response.message);
-                            throw new Error(`Failed to create updated memory: ${response.message}`);
-                        }
-                    } catch (createError) {
-                        // CREATE failed - original memory intact, no cleanup needed
-                        console.error('Failed to create updated memory:', createError);
-                        throw new Error(`Failed to update memory: ${createError.message}`);
-                    }
+                const updatePayload = {
+                    tags: payload.tags,
+                    memory_type: payload.memory_type,
+                    metadata: payload.metadata
+                };
+                // The form trims content, so outer whitespace alone is not an edit.
+                if (this.editingMemory.content.trim() !== payload.content) {
+                    updatePayload.content = payload.content;
                 }
+
+                response = await this.apiCall(`/memories/${originalContentHash}`, 'PUT', updatePayload);
+                if (!response.success) {
+                    throw new Error(response.message || 'Failed to update memory');
+                }
+                successMessage = this.t('toast.memoryUpdatedSuccess', 'Memory updated successfully');
             } else {
                 // Create new memory
                 response = await this.apiCall('/memories', 'POST', payload);
-                successMessage = 'Memory saved successfully';
+                successMessage = this.t('toast.memorySavedSuccess', 'Memory saved successfully');
             }
 
             this.closeModal(document.getElementById('addMemoryModal'));
@@ -2747,6 +3565,101 @@ class MemoryDashboard {
     }
 
     /**
+     * Build a shareable deep link for a memory (?memory=<content_hash>).
+     * Starts from the current URL so the origin, path and other params are kept.
+     * `store` is carried only when the memory was loaded from that store: the
+     * page's own ?store= says nothing about where a list-opened memory lives.
+     */
+    getMemoryUrl(contentHash, store = null) {
+        const url = new URL(window.location.href);
+        url.searchParams.set('memory', contentHash);
+        if (store) {
+            url.searchParams.set('store', store);
+        } else {
+            url.searchParams.delete('store');
+        }
+        // Drop the hash: the app doesn't use it for routing, and a stale
+        // anchor could scroll or confuse the recipient's page.
+        url.hash = '';
+        return url.toString();
+    }
+
+    getMemoryIdFromUrl() {
+        return new URL(window.location.href).searchParams.get('memory');
+    }
+
+    /**
+     * Remove ?memory= from the address after the details modal closes.
+     */
+    clearMemoryUrl() {
+        if (!this.getMemoryIdFromUrl()) return;
+        if (history.state && history.state.pushed) {
+            // We pushed this entry in showMemoryDetails: return to the preceding state
+            history.back();
+        } else {
+            // Opened from a pasted link: no earlier in-app entry, so just strip the param
+            const url = new URL(window.location.href);
+            url.searchParams.delete('memory');
+            history.replaceState(null, '', url.toString());
+        }
+    }
+
+    /**
+     * Open the memory named by ?memory= (deep link, refresh, Back/Forward).
+     */
+    async openMemoryFromUrl() {
+        const id = this.getMemoryIdFromUrl();
+        if (!id) return;
+
+        // The address can change while the request is in flight (Back/Forward):
+        // only act on the result if it still matches the current URL.
+        const isCurrent = () => this.getMemoryIdFromUrl() === id;
+
+        try {
+            // Honor a non-default store carried in the page URL (e.g. ?store=work&memory=<hash>)
+            const store = new URL(window.location.href).searchParams.get('store');
+            const query = store ? `?store=${encodeURIComponent(store)}` : '';
+            const memory = await this.apiCall(`/memories/${encodeURIComponent(id)}${query}`);
+            if (!isCurrent()) return;
+            this._pendingMemoryStore = store; // tell showMemoryDetails which store this came from
+            this.showMemoryDetails(memory);
+        } catch (error) {
+            if (!isCurrent()) return; // a stale failure must not touch a newer URL
+
+            // Keep the URL on auth failures so the link survives sign-in
+            if (error.status === 401) return;
+
+            if (error.status === 404) {
+                this.showToast(this.t('toast.memoryNotFound', 'This memory could not be found. It may have been deleted or edited.'), 'warning');
+            } else {
+                this.showToast(this.t('toast.memoryLoadFailed', 'Failed to load memory'), 'error');
+            }
+            // Drop the dead param so the address matches what's on screen
+            const url = new URL(window.location.href);
+            url.searchParams.delete('memory');
+            history.replaceState(null, '', url.toString());
+        }
+    }
+
+    /**
+     * Back/Forward support for memory deep links and the active section.
+     */
+    setupMemoryDeepLinks() {
+        window.addEventListener('popstate', () => {
+            if (!this.authState.initComplete) return;
+            const view = this.getViewFromUrl() || 'dashboard';
+            if (view !== this.currentView) {
+                this.switchView(view, { updateUrl: false });
+            }
+            const modal = document.getElementById('memoryModal');
+            if (this.getMemoryIdFromUrl()) {
+                this.openMemoryFromUrl();
+            } else if (modal && modal.classList.contains('active')) {
+                this.closeModal(modal, { updateUrl: false });
+            }
+        });
+    }
+    /**
      * Show memory details in modal
      */
     showMemoryDetails(memory) {
@@ -2754,17 +3667,39 @@ class MemoryDashboard {
         const title = document.getElementById('modalTitle');
         const content = document.getElementById('modalContent');
 
-        title.textContent = 'Memory Details';
+        this.setTranslatedText(title, 'modal.memoryDetails.title', 'Memory Details');
         content.innerHTML = this.renderMemoryDetails(memory);
 
         // Set up action buttons
         document.getElementById('editMemoryBtn').onclick = () => this.editMemory(memory);
         document.getElementById('deleteMemoryBtn').onclick = () => this.deleteMemory(memory);
         document.getElementById('shareMemoryBtn').onclick = () => this.shareMemory(memory);
+        const copyBtn = document.getElementById('copyMemoryContentBtn');
+        if (copyBtn) copyBtn.onclick = () => this.copyMemoryContent(memory);
 
         this.openModal(modal);
-    }
+        // Store this memory came from: only set by openMemoryFromUrl, otherwise the default store
+        this.openMemoryStore = this._pendingMemoryStore || null;
+        this._pendingMemoryStore = null;
 
+        // Make the open memory addressable (skip if the URL already points at it)
+        const id = memory.content_hash;
+        const current = this.getMemoryIdFromUrl();
+        if (current !== id) {
+            // Keep the section hash (#2166): Back/Forward onto this entry must not
+            // switch sections. Shared links (shareMemory) still drop it.
+            const memoryUrl = new URL(this.getMemoryUrl(id, this.openMemoryStore));
+            memoryUrl.hash = window.location.hash;
+            const url = memoryUrl.toString();
+            if (current) {
+                // Another memory is already in the address: swap it in place, so history
+                // never holds two memory entries in a row (closing would reopen the first).
+                history.replaceState({ memory: id, pushed: !!(history.state && history.state.pushed) }, '', url);
+            } else {
+                history.pushState({ memory: id, pushed: true }, '', url);
+            }
+        }
+    }
     /**
      * Render memory details HTML
      */
@@ -2775,21 +3710,21 @@ class MemoryDashboard {
         return `
             <div class="memory-detail">
                 <div class="memory-meta">
-                    <p><strong>Created:</strong> ${createdDate} ${this.renderTimeIcon(memory.created_at)}</p>
-                    ${updatedDate ? `<p><strong>Updated:</strong> ${updatedDate}</p>` : ''}
-                    <p><strong>Type:</strong> ${memory.memory_type || 'note'}</p>
-                    <p><strong>ID:</strong> ${memory.content_hash}</p>
+                    <p><strong data-i18n="modal.memoryDetails.created">${this.escapeHtml(this.t('modal.memoryDetails.created', 'Created:'))}</strong> ${createdDate}</p>
+                    ${updatedDate ? `<p><strong data-i18n="modal.memoryDetails.updated">${this.escapeHtml(this.t('modal.memoryDetails.updated', 'Updated:'))}</strong> ${updatedDate}</p>` : ''}
+                    <p><strong data-i18n="modal.memoryDetails.type">${this.escapeHtml(this.t('modal.memoryDetails.type', 'Type:'))}</strong> ${this.escapeHtml(memory.memory_type || 'note')}</p>
+                    <p><strong data-i18n="modal.memoryDetails.id">${this.escapeHtml(this.t('modal.memoryDetails.id', 'ID:'))}</strong> ${this.escapeHtml(memory.content_hash)}</p>
                 </div>
 
                 <div class="memory-detail-section">
-                    <h4>Content</h4>
+                    <h4 data-i18n="modal.memoryDetails.content">${this.escapeHtml(this.t('modal.memoryDetails.content', 'Content'))}</h4>
                     <div class="content-text detail-content-text${memory.content && memory.content.length > 200 ? ' detail-content-collapsed' : ''}">${this.escapeHtml(memory.content)}</div>
-                    ${memory.content && memory.content.length > 200 ? '<button class="content-toggle-btn" data-action="toggle-content">▼ Show full content</button>' : ''}
+                    ${memory.content && memory.content.length > 200 ? '<button class="content-toggle-btn" data-action="toggle-content">▼ ' + this.escapeHtml(this.t('modal.memoryDetails.showFullContent', 'Show full content')) + '</button>' : ''}
                 </div>
 
                 ${memory.tags && memory.tags.length > 0 ? `
                     <div class="memory-tags-section">
-                        <h4>Tags</h4>
+                        <h4 data-i18n="modal.memoryDetails.tags">${this.escapeHtml(this.t('modal.memoryDetails.tags', 'Tags'))}</h4>
                         <div class="memory-tags">
                             ${memory.tags.map(tag => `<span class="tag">${this.escapeHtml(tag)}</span>`).join('')}
                         </div>
@@ -2799,7 +3734,7 @@ class MemoryDashboard {
                 ${memory.metadata ? `
                     <div class="memory-metadata">
                         <h4 class="metadata-toggle" style="cursor: pointer; user-select: none;">
-                            <span class="toggle-icon">▶</span> Metadata
+                            <span class="toggle-icon">▶</span> <span data-i18n="modal.memoryDetails.metadata">${this.escapeHtml(this.t('modal.memoryDetails.metadata', 'Metadata'))}</span>
                         </h4>
                         <div class="metadata-content">
                             ${this.renderMetadata(memory.metadata)}
@@ -2815,7 +3750,7 @@ class MemoryDashboard {
      */
     renderMetadata(metadata) {
         if (!metadata || typeof metadata !== 'object') {
-            return '<p class="metadata-empty">No metadata available</p>';
+            return `<p class="metadata-empty" data-i18n="modal.memoryDetails.noMetadata">${this.escapeHtml(this.t('modal.memoryDetails.noMetadata', 'No metadata available'))}</p>`;
         }
 
         let html = '<div class="metadata-items">';
@@ -2853,7 +3788,7 @@ class MemoryDashboard {
      * Delete memory
      */
     async deleteMemory(memory) {
-        if (!confirm('Are you sure you want to delete this memory? This action cannot be undone.')) {
+        if (!confirm(this.t('modal.memoryDetails.confirmDelete', 'Are you sure you want to delete this memory? This action cannot be undone.'))) {
             return;
         }
 
@@ -2891,8 +3826,8 @@ class MemoryDashboard {
         const saveBtn = document.getElementById('saveMemoryBtn');
 
         // Update modal for editing
-        title.textContent = 'Edit Memory';
-        saveBtn.textContent = 'Update Memory';
+        this.setTranslatedText(title, 'modal.addMemory.editTitle', 'Edit Memory');
+        this.setTranslatedText(saveBtn, 'modal.addMemory.update', 'Update Memory');
 
         // Pre-fill the form with existing data
         document.getElementById('memoryContent').value = memory.content || '';
@@ -2919,28 +3854,38 @@ class MemoryDashboard {
      * Share memory
      */
     shareMemory(memory) {
-        // Create shareable data
-        const shareData = {
+        const link = this.getMemoryUrl(memory.content_hash, this.openMemoryStore);
+
+        if (navigator.share) {
+            navigator.share({
+                title: this.t('modal.memoryDetails.shareTitle', 'Memory from MCP Memory Service'),
+                url: link
+            }).catch(err => {
+                if (err.name === 'AbortError') return; // user dismissed the share sheet
+                this.copyMemoryLink(link);
+            });
+        } else {
+            this.copyMemoryLink(link);
+        }
+    }
+
+    copyMemoryLink(link) {
+        navigator.clipboard.writeText(link).then(() => {
+            this.showToast(this.t('toast.linkCopied', 'Memory link copied to clipboard'), 'success');
+        }).catch(err => {
+            console.error('Could not copy link: ', err);
+            this.showToast(this.t('toast.copyFailed', 'Failed to copy to clipboard'), 'error');
+        });
+    }
+
+    copyMemoryContent(memory) {
+        this.fallbackShare({
             content: memory.content,
             tags: memory.tags || [],
             type: memory.memory_type || 'note',
             created: new Date(memory.created_at * 1000).toISOString(),
             id: memory.content_hash
-        };
-
-        // Try to use Web Share API if available
-        if (navigator.share) {
-            navigator.share({
-                title: 'Memory from MCP Memory Service',
-                text: memory.content,
-                url: window.location.href
-            }).catch(err => {
-                // Share API failed, fall back to clipboard
-                this.fallbackShare(shareData);
-            });
-        } else {
-            this.fallbackShare(shareData);
-        }
+        });
     }
 
     /**
@@ -2961,6 +3906,7 @@ class MemoryDashboard {
      * Handle data export
      */
     async handleExportData() {
+        this._clearOperationError('export');
         try {
         this.showToast(this.t('toast.exportPreparing', 'Preparing export...'), 'info');
 
@@ -3019,7 +3965,11 @@ class MemoryDashboard {
             );
         } catch (error) {
             console.error('Export error:', error);
-            this.showToast(this.t('toast.exportFailed', 'Failed to export data'), 'error');
+            this._reportOperationError(
+                'export',
+                { key: 'toast.exportFailed', fallback: 'Failed to export data' },
+                { key: 'actions.exportData', fallback: 'Export Data' }
+            );
         }
     }
 
@@ -3035,7 +3985,7 @@ class MemoryDashboard {
     }
 
     if (!memories || memories.length === 0) {
-    container.innerHTML = '<p class="empty-state">No memories found. <a href="#" data-action="add-memory">Add your first memory</a></p>';
+    container.innerHTML = `<p class="empty-state"><span data-i18n="sections.recentMemoriesEmpty">${this.escapeHtml(this.t('sections.recentMemoriesEmpty', 'No memories found.'))}</span> <a href="#" data-action="add-memory" data-i18n="sections.addFirstMemory">${this.escapeHtml(this.t('sections.addFirstMemory', 'Add your first memory'))}</a></p>`;
     return;
     }
 
@@ -3086,9 +4036,11 @@ class MemoryDashboard {
                 // Remove button
                 const removeBtn = groupEl.querySelector('.btn-remove');
                 if (removeBtn) {
+                    // A re-render during a removal must not hand out a fresh, enabled button.
+                    this._trackRemovalButton(group.upload_id, removeBtn);
                     removeBtn.addEventListener('click', async (e) => {
                         e.stopPropagation();
-                        await this.removeDocument(group.upload_id, group.source_file);
+                        await this.removeDocument(group.upload_id, group.source_file, removeBtn);
                         // removeDocument() already handles view refresh
                     });
                 }
@@ -3110,7 +4062,7 @@ class MemoryDashboard {
 
             if (isDocumentChunk && !processedHashes.has(memory.content_hash)) {
                 const uploadId = memory.metadata.upload_id;
-                const sourceFile = memory.metadata.source_file || 'Unknown file';
+                const sourceFile = memory.metadata.source_file || this.t('documents.unknownFile', 'Unknown file');
 
                 if (!documentGroups.has(uploadId)) {
                     documentGroups.set(uploadId, {
@@ -3176,7 +4128,7 @@ class MemoryDashboard {
         return `
             <div class="document-group" data-upload-id="${this.escapeHtml(group.upload_id)}">
                 <div class="document-header">
-                    <div class="document-icon">📄</div>
+                    <div class="document-icon"><svg width="20" height="20" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg></div>
                     <div class="document-info">
                         <div class="document-title">${fileName}</div>
                         <div class="document-meta">
@@ -3185,7 +4137,7 @@ class MemoryDashboard {
                     </div>
                 </div>
                 <div class="document-preview">
-                    ${group.memories[0] ? this.escapeHtml(group.memories[0].content.substring(0, 150)) + (group.memories[0].content.length > 150 ? '...' : '') : 'No content preview available'}
+                    ${group.memories[0] ? this.escapeHtml(group.memories[0].content.substring(0, 150)) + (group.memories[0].content.length > 150 ? '...' : '') : this.escapeHtml(this.t('documents.noPreview', 'No content preview available'))}
                 </div>
                 ${uniqueTags.length > 0 ? `
                     <div class="document-tags">
@@ -3194,17 +4146,19 @@ class MemoryDashboard {
                     </div>
                 ` : ''}
                 <div class="document-actions">
-                    <button class="btn-icon btn-view-chunks" title="View all chunks">
+                    <button class="btn-icon btn-view-chunks" title="${this.escapeHtml(this.t('documents.viewAllChunksTip', 'View all chunks'))}"
+                            data-i18n-title="documents.viewAllChunksTip">
                         <svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24">
                             <path d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/>
                         </svg>
-                        <span>View Chunks</span>
+                        <span data-i18n="documents.viewChunks">${this.escapeHtml(this.t('documents.viewChunks', 'View Chunks'))}</span>
                     </button>
-                    <button class="btn-icon btn-remove" title="Remove document">
+                    <button class="btn-icon btn-remove" title="${this.escapeHtml(this.t('documents.removeTip', 'Remove document'))}"
+                            data-i18n-title="documents.removeTip">
                         <svg width="16" height="16" fill="currentColor" viewBox="0 0 24 24">
                             <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>
                         </svg>
-                        <span>Remove</span>
+                        <span data-i18n="documents.remove">${this.escapeHtml(this.t('documents.remove', 'Remove'))}</span>
                     </button>
                 </div>
             </div>
@@ -3220,7 +4174,7 @@ class MemoryDashboard {
         modal.innerHTML = `
             <div class="modal-content large-modal">
                 <div class="modal-header">
-                    <h3>📄 ${this.escapeHtml(group.source_file)}</h3>
+                    <h3>${this.escapeHtml(group.source_file)}</h3>
                     <button class="modal-close">&times;</button>
                 </div>
                 <div class="modal-body">
@@ -3277,7 +4231,7 @@ class MemoryDashboard {
         }
 
         if (!tags || tags.length === 0) {
-            container.innerHTML = '<div class="no-tags">No tags found.</div>';
+            container.innerHTML = `<div class="no-tags" data-i18n="browse.noTagsShort">${this.escapeHtml(this.t('browse.noTagsShort', 'No tags found.'))}</div>`;
             return;
         }
 
@@ -3308,7 +4262,7 @@ class MemoryDashboard {
         const container = document.getElementById('searchResultsList');
 
         if (!results || results.length === 0) {
-            container.innerHTML = '<p class="empty-state">No results found. Try a different search term.</p>';
+            container.innerHTML = `<p class="empty-state" data-i18n="search.results.none">${this.escapeHtml(this.t('search.results.none', 'No results found. Try a different search term.'))}</p>`;
             return;
         }
 
@@ -3343,9 +4297,9 @@ class MemoryDashboard {
         ${this.renderQualityBadge(memory)}
     <div class="memory-header">
         <div class="memory-meta">
-                        <span>${createdDate} ${this.renderTimeIcon(memory.created_at)}</span>
-            ${memory.memory_type ? `<span> • ${memory.memory_type}</span>` : ''}
-        ${relevanceScore ? `<span> • ${relevanceScore}% match</span>` : ''}
+            ${memory.memory_type ? `<span class="memory-type" data-type="${this.escapeHtml(memory.memory_type)}">${this.escapeHtml(memory.memory_type)}</span>` : ''}
+            <span>${createdDate} ${this.renderTimeIcon(memory.created_at)}</span>
+            ${relevanceScore ? `<span>${relevanceScore}% match</span>` : ''}
         </div>
                 </div>
 
@@ -3391,10 +4345,11 @@ class MemoryDashboard {
      * Update search results count
      */
     updateResultsCount(count) {
-        const element = document.getElementById('resultsCount');
-        if (element) {
-            element.textContent = `${count} result${count !== 1 ? 's' : ''}`;
-        }
+        // Same split as searchDocumentContent(): the stored key is what a
+        // later language switch fills, so 1 and every other count stay apart.
+        const key = count === 1 ? 'search.results.count.one' : 'search.results.count';
+        const fallback = count === 1 ? '{count} result' : '{count} results';
+        this.setCountedText(document.getElementById('resultsCount'), key, fallback, count);
     }
 
     /**
@@ -3418,36 +4373,38 @@ class MemoryDashboard {
                 filters.push({
                     type: 'tag',
                     value: tag,
-                    label: `Tag: ${tag}`
+                    label: this.t('search.filters.activeTag', 'Tag: {tag}', { tag })
                 });
             });
         }
 
         if (dateFilter) {
             const dateLabels = {
-                'today': 'Today',
-                'week': 'This week',
-                'month': 'This month',
-                'year': 'This year'
+                'today': this.t('search.filters.date.today', 'Today'),
+                'yesterday': this.t('search.filters.date.yesterday', 'Yesterday'),
+                'week': this.t('search.filters.date.week', 'This week'),
+                'month': this.t('search.filters.date.month', 'This month'),
+                'quarter': this.t('search.filters.date.quarter', 'This quarter'),
+                'year': this.t('search.filters.date.year', 'This year')
             };
             filters.push({
                 type: 'date',
                 value: dateFilter,
-                label: `Date: ${dateLabels[dateFilter] || dateFilter}`
+                label: this.t('search.filters.activeDate', 'Date: {date}', { date: dateLabels[dateFilter] || dateFilter })
             });
         }
 
         if (typeFilter) {
             const typeLabels = {
-                'note': 'Notes',
-                'code': 'Code',
-                'reference': 'References',
-                'idea': 'Ideas'
+                'note': this.t('search.filters.type.note', 'Notes'),
+                'code': this.t('search.filters.type.code', 'Code'),
+                'reference': this.t('search.filters.type.reference', 'References'),
+                'idea': this.t('search.filters.type.idea', 'Ideas')
             };
             filters.push({
                 type: 'type',
                 value: typeFilter,
-                label: `Type: ${typeLabels[typeFilter] || typeFilter}`
+                label: this.t('search.filters.activeType', 'Type: {type}', { type: typeLabels[typeFilter] || typeFilter })
             });
         }
 
@@ -3466,15 +4423,16 @@ class MemoryDashboard {
             </div>
         `).join('');
 
-        // Add event listeners for filter removal
-        filtersList.addEventListener('click', (e) => {
+        // Assigned, not added: this runs on every filter change and language
+        // switch, and each added listener would remove the filter once more.
+        filtersList.onclick = (e) => {
             const button = e.target.closest('.remove-filter');
             if (!button) return;
 
             const type = button.dataset.filterType;
             const value = button.dataset.filterValue;
             this.removeFilter(type, value);
-        });
+        };
     }
 
     /**
@@ -3516,6 +4474,14 @@ class MemoryDashboard {
         if (tagFilter) tagFilter.value = '';
         if (dateFilter) dateFilter.value = '';
         if (typeFilter) typeFilter.value = '';
+
+        // Cancel a filter search that is still running, and drop its loading state
+        this.filterSearchId = (this.filterSearchId || 0) + 1;
+        const applyBtn = document.getElementById('applyFiltersBtn');
+        if (applyBtn) {
+            applyBtn.classList.remove('loading');
+            applyBtn.disabled = false;
+        }
 
         this.searchResults = [];
         this.renderSearchResults([]);
@@ -3601,32 +4567,55 @@ class MemoryDashboard {
      * Update connection status indicator
      */
     updateConnectionStatus(status) {
-        const statusElement = document.getElementById('connectionStatus');
-        if (statusElement) {
-            const indicator = statusElement.querySelector('.status-indicator');
-            const text = statusElement.querySelector('.status-text');
-            if (!indicator || !text) return;
+        if (!this.statusIsland) return;
+        // The island keeps the key, not the text, so a language switch re-renders it.
+        const text = (key, fallback) => ({ key, fallback });
+        let entry;
+        switch (status) {
+            case 'connected':
+                entry = { state: 'ready', text: text('status.connected', 'Connected') };
+                break;
+            case 'connecting':
+                entry = { state: 'busy', progress: 'unknown', text: text('status.connecting', 'Connecting...') };
+                break;
+            case 'disconnected':
+                // The stream retries by itself with a growing delay; the action skips the wait.
+                // It is offered only where a new attempt can help, not while signed out.
+                entry = {
+                    state: 'error',
+                    text: text('status.disconnected', 'Disconnected'),
+                    actions: this.authState.requiresAuth && !this.authState.isAuthenticated ? [] : [{
+                        id: 'reconnect',
+                        label: text('island.reconnect', 'Reconnect'),
+                        run: () => this.setupSSE(),
+                    }],
+                };
+                break;
+            case 'unauthorized':
+                // The server refused the stream ticket (401/403): trying again cannot help.
+                entry = { state: 'error', text: text('error.authRequired', 'Authentication required') };
+                break;
+            default:
+                entry = { state: 'error', text: text('status.unknown', 'Unknown') };
+        }
+        entry.label = text('island.source.connection', 'Live updates');
+        // A connection failure is not dismissible: it ends with the next report of this source.
+        this.statusIsland.report('connection', entry);
+    }
 
-            // Reset indicator classes
-            indicator.className = 'status-indicator';
-
-            switch (status) {
-                case 'connected':
-                    text.textContent = 'Connected';
-                    // Connected uses default green color (no additional class needed)
-                    break;
-                case 'connecting':
-                    text.textContent = 'Connecting...';
-                    indicator.classList.add('connecting');
-                    break;
-                case 'disconnected':
-                    text.textContent = 'Disconnected';
-                    indicator.classList.add('disconnected');
-                    break;
-                default:
-                    text.textContent = 'Unknown';
-                    indicator.classList.add('disconnected');
+    /**
+     * Create the header's status island. It is an addition: if the script is missing
+     * or the island throws, the dashboard works without it.
+     */
+    setupStatusIsland() {
+        this.statusIsland = null;
+        try {
+            const root = document.getElementById('statusIsland');
+            if (root && typeof StatusIsland === 'function') {
+                this.statusIsland = new StatusIsland({ root, t: (key, fallback, vars) => this.t(key, fallback, vars) });
             }
+        } catch (error) {
+            console.warn('Status island unavailable:', error);
         }
     }
 
@@ -3657,7 +4646,9 @@ class MemoryDashboard {
         // Handle 401 responses
         if (response.status === 401) {
             this.handleAuthFailure();
-            throw new Error('Authentication required');
+            const authError = new Error(this.t('error.authRequired', 'Authentication required'));
+            authError.status = 401;
+            throw authError;
         }
 
         if (!response.ok) {
@@ -3666,7 +4657,15 @@ class MemoryDashboard {
             // callers can branch on machine-readable values instead of
             // substring-matching the human-readable message (which breaks on
             // wording / translation changes — see PR #807 review).
-            const err = new Error(errorData.detail || `HTTP ${response.status}`);
+            // `detail` is not always a string: the OAuth scope checks send
+            // {error, error_description} and request validation sends a list.
+            // Error() stringified those to "[object Object]" in every toast
+            // (#1743), so only non-empty strings become the message.
+            const detail = errorData.detail;
+            const text = (value) => (typeof value === 'string' && value) || null;
+            const message = text(detail) || text(detail?.error_description)
+                || text(detail?.error) || `HTTP ${response.status}`;
+            const err = new Error(message);
             err.status = response.status;
             err.detail = errorData.detail;
             err.body = errorData;
@@ -3699,7 +4698,7 @@ class MemoryDashboard {
             if (!this._lastAuthFailureToast || (now - this._lastAuthFailureToast) > 30000) {
                 this._lastAuthFailureToast = now;
                 console.warn('Got 401 despite being authenticated — credentials may have been invalidated');
-                this.showToast('Session expired or credentials changed. Please refresh the page.', 'warning');
+                this.showToast(this.t('toast.authSessionExpired', 'Session expired or credentials changed. Please refresh the page.'), 'warning');
             }
             // Mark as unauthenticated so the next 401 triggers the full
             // re-auth flow (clear credentials + show modal) instead of
@@ -3764,14 +4763,16 @@ class MemoryDashboard {
             // Load dashboard data
             await this.loadVersion();
             await this.loadDashboardData();
+            this.restoreViewFromUrl();
+            await this.openMemoryFromUrl();
             this.checkSyncStatus();
             this.startSyncStatusMonitoring();
-            this.showToast('Authentication successful', 'success');
+            this.showToast(this.t('toast.authSuccess', 'Authentication successful'), 'success');
 
             return true;
         } catch (error) {
             // Key is invalid — clean up
-            this.showToast('Authentication failed. Please check your API key.', 'error');
+            this.showToast(this.t('toast.authFailed', 'Authentication failed. Please check your API key.'), 'error');
             this._clearCredentials();
             return false;
         }
@@ -3859,7 +4860,7 @@ class MemoryDashboard {
         const actionText = document.getElementById('serverActionText');
 
         if (actionStatus) { actionStatus.style.display = 'flex'; }
-        if (actionText) { actionText.textContent = 'Checking for updates...'; }
+        this.setTranslatedText(actionText, 'modal.settings.server.checking', 'Checking for updates...');
 
         try {
             const data = await this.apiCall('/server/version/check');
@@ -3867,24 +4868,24 @@ class MemoryDashboard {
 
             if (data.update_available) {
                 if (statusEl) {
-                    statusEl.textContent = `Yes - ${data.commits_behind} commit(s) available`;
+                    this.setTranslatedText(statusEl, 'modal.settings.server.commitsAvailable', 'Yes - {count} commit(s) available', { count: data.commits_behind });
                     statusEl.style.color = 'var(--success, #10b981)';
                     statusEl.style.fontWeight = '600';
                 }
                 if (updateBtn) { updateBtn.style.display = 'inline-flex'; }
-                this.showToast(`${data.commits_behind} update(s) available!`, 'info');
+                this.showToast(this.t('modal.settings.server.updatesAvailable', '{count} update(s) available', { count: data.commits_behind }), 'info');
             } else {
                 if (statusEl) {
-                    statusEl.textContent = 'Up to date';
+                    this.setTranslatedText(statusEl, 'modal.settings.server.upToDate', 'Up to date');
                     statusEl.style.color = 'var(--text-secondary)';
                 }
                 if (updateBtn) { updateBtn.style.display = 'none'; }
-                this.showToast('Already up to date.', 'success');
+                this.showToast(this.t('modal.settings.server.alreadyUpToDate', 'Already up to date.'), 'success');
             }
         } catch (error) {
             if (actionStatus) { actionStatus.style.display = 'none'; }
-            if (statusEl) { statusEl.textContent = 'Check failed'; }
-            this.showToast('Failed to check for updates: ' + error.message, 'error');
+            this.setTranslatedText(statusEl, 'modal.settings.server.checkFailed', 'Check failed');
+            this.showToast(this.t('modal.settings.server.checkFailedWithError', 'Failed to check for updates: {error}', { error: error.message }), 'error');
         }
     }
 
@@ -3897,20 +4898,21 @@ class MemoryDashboard {
      * the process actually rolled over instead of trusting /api/health.
      */
     async updateAndRestart(force = false) {
-        if (!force && !confirm('This will pull the latest code, install dependencies, and restart the server. Continue?')) {
+        if (!force && !confirm(this.t('modal.settings.server.confirmUpdate', 'This will pull the latest code, install dependencies, and restart the server. Continue?'))) {
             return;
         }
 
+        this._clearOperationError('server-update');
         const actionStatus = document.getElementById('serverActionStatus');
         const actionText = document.getElementById('serverActionText');
 
         if (actionStatus) { actionStatus.style.display = 'flex'; }
-        if (actionText) { actionText.textContent = 'Pulling updates and installing...'; }
+        this.setTranslatedText(actionText, 'modal.settings.server.pulling', 'Pulling updates and installing...');
 
         try {
             const data = await this.apiCall('/server/update', 'POST', { confirm: true, force });
 
-            if (actionText) { actionText.textContent = 'Update complete. Server restarting...'; }
+            this.setTranslatedText(actionText, 'modal.settings.server.updateComplete', 'Update complete. Server restarting...');
             // Show captured git/pip output in console for diagnostics
             if (data.git_output) { console.info('git pull:\n' + data.git_output); }
             if (data.pip_output) { console.info('pip install:\n' + data.pip_output); }
@@ -3924,14 +4926,24 @@ class MemoryDashboard {
             // substring-matching the message — error wording can change
             // between releases and gets translated, status codes don't.
             if (error.status === 409) {
-                this.showToast('Update blocked: ' + msg, 'error');
-                if (confirm('The server has uncommitted local changes that will block the pull.\n\n' + msg + '\n\nForce-pull anyway? (Local changes may be overwritten.)')) {
+                // Keep Settings visible while the force retry reports progress.
+                // Only close it to reveal a persistent final/declined error.
+                if (confirm(this.t('modal.settings.server.confirmForcePull', 'The server has uncommitted local changes that will block the pull.\n\n{error}\n\nForce-pull anyway? (Local changes may be overwritten.)', { error: msg }))) {
                     return this.updateAndRestart(true);
                 }
+                this._reportOperationError(
+                    'server-update',
+                    { key: 'modal.settings.server.updateBlocked', fallback: 'Update blocked: {error}', vars: { error: msg } },
+                    { key: 'modal.settings.tabs.server', fallback: 'Server' }
+                );
                 return;
             }
 
-            this.showToast('Update failed: ' + msg, 'error');
+            this._reportOperationError(
+                'server-update',
+                { key: 'modal.settings.server.updateFailed', fallback: 'Update failed: {error}', vars: { error: msg } },
+                { key: 'modal.settings.tabs.server', fallback: 'Server' }
+            );
         }
     }
 
@@ -3940,10 +4952,11 @@ class MemoryDashboard {
      * so pollServerHealth can verify the process actually rolled over.
      */
     async restartServer() {
-        if (!confirm('Are you sure you want to restart the server? This will temporarily disconnect all clients.')) {
+        if (!confirm(this.t('modal.settings.server.confirmRestart', 'Are you sure you want to restart the server? This will temporarily disconnect all clients.'))) {
             return;
         }
 
+        this._clearOperationError('server-restart');
         try {
             const data = await this.apiCall('/server/restart', 'POST', { confirm: true });
             this.showRestartOverlay(data.pre_restart_pid, data.pre_restart_version);
@@ -3952,7 +4965,11 @@ class MemoryDashboard {
             if (error.message && error.message.includes('fetch')) {
                 this.showRestartOverlay(null, null);
             } else {
-                this.showToast('Restart failed: ' + error.message, 'error');
+                this._reportOperationError(
+                    'server-restart',
+                    { key: 'modal.settings.server.restartFailed', fallback: 'Restart failed: {error}', vars: { error: error.message } },
+                    { key: 'modal.settings.tabs.server', fallback: 'Server' }
+                );
             }
         }
     }
@@ -3971,6 +4988,13 @@ class MemoryDashboard {
         const statusEl = document.getElementById('restartStatus');
 
         if (overlay) { overlay.style.display = 'flex'; }
+        // "Reconnecting in {seconds}s": the countdown span moves to wherever
+        // the language puts {seconds}, and the interval below keeps updating it.
+        const countdownLine = countdownEl ? countdownEl.parentElement : null;
+        if (countdownLine) {
+            const [before, after = ''] = this.t('modal.settings.server.reconnectingIn', 'Reconnecting in {seconds}s').split('{seconds}');
+            countdownLine.replaceChildren(before, countdownEl, after);
+        }
 
         let countdown = 5;
         let attempts = 0;
@@ -3993,14 +5017,14 @@ class MemoryDashboard {
      */
     async pollServerHealth(statusEl, overlay, attempts, maxAttempts, preRestartPid, preRestartVersion) {
         if (attempts >= maxAttempts) {
-            if (statusEl) { statusEl.textContent = 'Server did not come back online. Please check manually.'; }
+            this.setTranslatedText(statusEl, 'modal.settings.server.notBackOnline', 'Server did not come back online. Please check manually.');
             setTimeout(() => {
                 if (overlay) { overlay.style.display = 'none'; }
             }, 5000);
             return;
         }
 
-        if (statusEl) { statusEl.textContent = `Attempt ${attempts + 1}/${maxAttempts} - Waiting for server...`; }
+        this.setTranslatedText(statusEl, 'modal.settings.server.attempt', 'Attempt {attempt}/{max} - Waiting for server...', { attempt: attempts + 1, max: maxAttempts });
 
         try {
             // Probe /server/status (auth-protected); fall back to /api/health
@@ -4019,7 +5043,7 @@ class MemoryDashboard {
                 }
 
                 if (restarted) {
-                    if (statusEl) { statusEl.textContent = `Server is back online (v${status.version}, pid ${status.pid})! Reloading...`; }
+                    this.setTranslatedText(statusEl, 'modal.settings.server.backOnline', 'Server is back online (v{version}, pid {pid})! Reloading...', { version: status.version, pid: status.pid });
                     setTimeout(() => {
                         window.location.reload();
                     }, 1500);
@@ -4028,9 +5052,7 @@ class MemoryDashboard {
                 // Status responded but pid+version unchanged — process didn't actually restart.
                 // Keep polling; on the final attempt we surface a warning below.
                 if (attempts === maxAttempts - 1) {
-                    if (statusEl) {
-                        statusEl.textContent = `Process did not restart (still pid ${status.pid}, v${status.version}). The update may have failed silently — check server logs.`;
-                    }
+                    this.setTranslatedText(statusEl, 'modal.settings.server.didNotRestart', 'Process did not restart (still pid {pid}, v{version}). The update may have failed silently — check server logs.', { pid: status.pid, version: status.version });
                     setTimeout(() => {
                         if (overlay) { overlay.style.display = 'none'; }
                     }, 8000);
@@ -4040,7 +5062,7 @@ class MemoryDashboard {
                 // /server/status unavailable (server still down or auth-gated) — try /api/health as a liveness probe
                 const response = await fetch('api/health');
                 if (response.ok && preRestartPid == null && preRestartVersion == null) {
-                    if (statusEl) { statusEl.textContent = 'Server is back online! Reloading...'; }
+                    this.setTranslatedText(statusEl, 'modal.settings.server.backOnlineReloading', 'Server is back online, reloading');
                     setTimeout(() => { window.location.reload(); }, 1500);
                     return;
                 }
@@ -4069,23 +5091,14 @@ class MemoryDashboard {
         }
     }
 
-    closeModal(modal) {
+    closeModal(modal, { updateUrl = true } = {}) {
+        const wasActive = modal.classList.contains('active');
         modal.classList.remove('active');
         document.body.style.overflow = '';
-    }
 
-    /**
-     * Loading state management
-     */
-    setLoading(loading) {
-        this.isLoading = loading;
-        const indicator = document.getElementById('loadingOverlay');
-        if (indicator) {
-            if (loading) {
-                indicator.classList.remove('hidden');
-            } else {
-                indicator.classList.add('hidden');
-            }
+        // Closing the details modal also restores the address (only once per open)
+        if (wasActive && updateUrl && modal.id === 'memoryModal') {
+            this.clearMemoryUrl();
         }
     }
 
@@ -4094,7 +5107,6 @@ class MemoryDashboard {
      */
     async viewDocumentMemory(uploadId) {
         try {
-            this.setLoading(true);
             const response = await this.apiCall(`/documents/search-content/${uploadId}`);
 
             if (response.status === 'success' || response.status === 'partial') {
@@ -4104,8 +5116,13 @@ class MemoryDashboard {
                 const stats = document.getElementById('memoryViewerStats');
                 const chunksList = document.getElementById('memoryChunksList');
 
-                filename.textContent = response.filename || 'Document';
-                stats.textContent = `${response.total_found} chunk${response.total_found !== 1 ? 's' : ''} found`;
+                filename.textContent = response.filename || this.t('documents.untitled', 'Document');
+                const found = response.total_found;
+                const key = found === 1
+                    ? 'modal.memoryViewer.chunksFound.one'
+                    : 'modal.memoryViewer.chunksFound';
+                const fallback = found === 1 ? '{count} chunk found' : '{count} chunks found';
+                this.setCountedText(stats, key, fallback, found);
 
                 // Render chunks
                 if (response.memories && response.memories.length > 0) {
@@ -4132,7 +5149,7 @@ class MemoryDashboard {
 
                     chunksList.innerHTML = chunksHtml;
                 } else {
-                    chunksList.innerHTML = '<p class="text-muted">No memory chunks found for this document.</p>';
+                    chunksList.innerHTML = `<p class="text-muted" data-i18n="documents.noChunks">${this.escapeHtml(this.t('documents.noChunks', 'No memory chunks found for this document.'))}</p>`;
                 }
 
                 modal.style.display = 'flex';
@@ -4151,8 +5168,6 @@ class MemoryDashboard {
         } catch (error) {
             console.error('Error viewing document memory:', error);
             this.showToast(this.t('toast.errorLoadingDocumentMemories', 'Error loading document memories'), 'error');
-        } finally {
-            this.setLoading(false);
         }
     }
 
@@ -4169,16 +5184,34 @@ class MemoryDashboard {
     /**
      * Remove document and its memories
      */
-    async removeDocument(uploadId, filename) {
+    async removeDocument(uploadId, filename, button = null) {
         console.log('removeDocument called with:', { uploadId, filename, currentView: this.currentView });
 
-        if (!confirm(`Remove "${filename}" and all its memory chunks?\n\nThis action cannot be undone.`)) {
+        // One removal per upload: a second click after a re-render (Dashboard or
+        // Documents) must not start another DELETE, and it must not clear the island
+        // row that the running removal owns.
+        if (this._pendingRemovals.has(uploadId)) {
+            console.log('Removal already in flight for:', uploadId);
+            return;
+        }
+
+        if (!confirm(this.t('documents.removeConfirm', 'Remove "{filename}" and all its memory chunks?\n\nThis action cannot be undone.', { filename }))) {
             console.log('User cancelled removal');
             return;
         }
 
+        this._clearOperationError(`document-remove-${uploadId}`);
+        this._pendingRemovals.add(uploadId);
+        this._pendingRemovalButtons.set(uploadId, button);
+        // No page overlay: the island shows the removal, the button shows it is running.
+        if (button) button.disabled = true;
+        this._reportOperation(`document-remove-${uploadId}`, {
+            state: 'busy',
+            progress: 'unknown',
+            label: { fallback: filename },
+            text: { key: 'island.document.removing', fallback: 'Removing document' },
+        });
         try {
-            this.setLoading(true);
             console.log('Making DELETE request to:', `/documents/remove/${uploadId}`);
 
             const response = await this.apiCall(`/documents/remove/${uploadId}`, 'DELETE');
@@ -4193,6 +5226,7 @@ class MemoryDashboard {
                     }),
                     'success'
                 );
+                this.statusIsland?.clear(`document-remove-${uploadId}`);
                 // Refresh the current view (Dashboard or Documents tab)
                 console.log('Refreshing view:', this.currentView);
                 if (this.currentView === 'dashboard') {
@@ -4202,15 +5236,39 @@ class MemoryDashboard {
                 }
             } else {
                 console.error('Removal failed with response:', response);
-                this.showToast(this.t('toast.removeDocumentFailed', 'Failed to remove document'), 'error');
+                this._reportOperationError(
+                    `document-remove-${uploadId}`,
+                    { key: 'toast.removeDocumentFailed', fallback: 'Failed to remove document' },
+                    { fallback: filename }
+                );
             }
         } catch (error) {
             console.error('Error removing document:', error);
             console.error('Error stack:', error.stack);
-            this.showToast(this.t('toast.errorRemovingDocument', 'Error removing document'), 'error');
+            this._reportOperationError(
+                `document-remove-${uploadId}`,
+                { key: 'toast.errorRemovingDocument', fallback: 'Error removing document' },
+                { fallback: filename }
+            );
         } finally {
-            this.setLoading(false);
+            // A re-render while the request ran replaced the button we were handed;
+            // re-enable the one that is on screen now so a failed removal can be
+            // retried without waiting for the next render.
+            const current = this._pendingRemovalButtons.get(uploadId) || button;
+            this._pendingRemovals.delete(uploadId);
+            this._pendingRemovalButtons.delete(uploadId);
+            if (current) current.disabled = false;
         }
+    }
+
+    /**
+     * Track the button that is currently on screen for an upload and keep it
+     * disabled while a removal for that upload is in flight.
+     */
+    _trackRemovalButton(uploadId, button) {
+        if (!button || !uploadId || !this._pendingRemovals.has(uploadId)) return;
+        this._pendingRemovalButtons.set(uploadId, button);
+        button.disabled = true;
     }
 
     /**
@@ -4218,7 +5276,6 @@ class MemoryDashboard {
      */
     async searchDocumentContent(query) {
         try {
-            this.setLoading(true);
             const resultsContainer = document.getElementById('docSearchResults');
             const resultsList = document.getElementById('docSearchResultsList');
             const resultsCount = document.getElementById('docSearchCount');
@@ -4243,14 +5300,14 @@ class MemoryDashboard {
                 const extra = count > 20 ? ' (showing top 20)' : '';
                 const key = count === 1 ? 'documents.search.count.one' : 'documents.search.count.other';
                 const fallback = count === 1 ? '{count} result{extra}' : '{count} results{extra}';
-                const baseCount = this.t(key, fallback, { count, extra });
-                resultsCount.textContent = baseCount;
+                // Replaces the idle search.results.count label. One element, one count.
+                this.setCountedText(resultsCount, key, fallback, count, extra);
 
                 if (displayResults.length > 0) {
                     const resultsHtml = displayResults.map(result => {
                         const mem = result.memory;
                         const uploadIdTag = mem.tags?.find(tag => tag.startsWith('upload_id:'));
-                        const sourceFile = mem.metadata?.source_file || 'Unknown file';
+                        const sourceFile = mem.metadata?.source_file || this.t('documents.unknownFile', 'Unknown file');
                         const contentPreview = mem.content.length > 200
                             ? mem.content.substring(0, 200) + '...'
                             : mem.content;
@@ -4281,8 +5338,65 @@ class MemoryDashboard {
         } catch (error) {
             console.error('Error searching documents:', error);
             this.showToast(this.t('toast.errorPerformingSearch', 'Error performing search'), 'error');
-        } finally {
-            this.setLoading(false);
+        }
+    }
+
+    /** Reveal the header without discarding an unsaved Settings draft. */
+    _revealOperationStatus() {
+        const settingsModal = document.getElementById('settingsModal');
+        if (settingsModal && settingsModal.classList.contains('active')) {
+            // Closing the modal would discard unsaved preference edits, since
+            // openSettingsModal repopulates from this.settings: stash the values
+            // that differ from the saved preferences and restore them the next
+            // time Settings opens. Untouched fields are not stashed, so a newer
+            // choice saved in the meantime (e.g. the header theme toggle) is not
+            // silently overwritten on the next save.
+            const preferenceKeys = { themeSelect: 'theme', viewDensity: 'viewDensity', previewLines: 'previewLines' };
+            const draft = {};
+            Object.entries(preferenceKeys).forEach(([id, key]) => {
+                const field = document.getElementById(id);
+                if (field && field.value !== String(this.settings[key])) draft[id] = field.value;
+            });
+            this._settingsDraft = Object.keys(draft).length > 0 ? draft : null;
+            this.closeModal(settingsModal);
+        }
+    }
+
+    /** Clear a previous failure only when that operation is explicitly retried. */
+    _clearOperationError(source) {
+        this._operationErrorToasts?.get(source)?.remove();
+        this._operationErrorToasts?.delete(source);
+        try {
+            this.statusIsland?.clear(source);
+        } catch (error) {
+            console.warn('Could not clear operation status:', error);
+        }
+    }
+
+    /** Keep a long operation's failure until dismissal or another attempt. */
+    _reportOperationError(source, text, label) {
+        this._revealOperationStatus();
+        this._reportOperation(source, { state: 'error', text, label, dismissible: true });
+    }
+
+    /** Preserve error feedback even if the optional island could not initialize. */
+    _reportOperation(source, entry) {
+        try {
+            if (this.statusIsland) {
+                this.statusIsland.report(source, entry);
+                // The view guards its own exceptions. A missing model entry means
+                // reporting failed silently, so retain the fallback as well.
+                if (!this.statusIsland.get || this.statusIsland.get(source)) return;
+            }
+        } catch (error) {
+            console.warn('Could not report operation status:', error);
+        }
+        if (entry.state === 'error') {
+            const text = entry.text;
+            this._operationErrorToasts ??= new Map();
+            this._operationErrorToasts.get(source)?.remove();
+            const toast = this.showToast(text.key ? this.t(text.key, text.fallback, text.vars) : text.fallback, 'error', 0);
+            if (toast) this._operationErrorToasts.set(source, toast);
         }
     }
 
@@ -4297,15 +5411,18 @@ class MemoryDashboard {
 
         container.appendChild(toast);
 
-        // Auto-remove after duration
-        setTimeout(() => {
-            toast.remove();
-        }, duration);
+        // A duration of zero keeps long-operation fallback errors until clicked.
+        if (duration > 0) {
+            setTimeout(() => {
+                toast.remove();
+            }, duration);
+        }
 
         // Click to remove
         toast.addEventListener('click', () => {
             toast.remove();
         });
+        return toast;
     }
 
     /**
@@ -4353,10 +5470,46 @@ class MemoryDashboard {
     }
 
     /**
+     * The OS dark-mode media query, or null where matchMedia is unavailable.
+     */
+    systemColorSchemeQuery() {
+        if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+            return null;
+        }
+        return window.matchMedia('(prefers-color-scheme: dark)');
+    }
+
+    /**
+     * Resolve a theme setting ('light', 'dark' or 'system') to 'light' or 'dark'.
+     */
+    resolveTheme(theme = this.settings.theme) {
+        if (theme === 'dark' || theme === 'light') {
+            return theme;
+        }
+        const query = this.systemColorSchemeQuery();
+        return query && query.matches ? 'dark' : 'light';
+    }
+
+    /**
+     * Re-apply the theme when the OS scheme changes, as long as the user follows it.
+     */
+    watchSystemColorScheme() {
+        const query = this.systemColorSchemeQuery();
+        if (!query || typeof query.addEventListener !== 'function') {
+            return;
+        }
+        query.addEventListener('change', () => {
+            if (this.settings.theme === 'system') {
+                this.applyTheme();
+            }
+        });
+    }
+
+    /**
      * Apply theme to the page
      */
     applyTheme(theme = this.settings.theme) {
-        const isDark = theme === 'dark';
+        const isDark = this.resolveTheme(theme) === 'dark';
         document.body.classList.toggle('dark-mode', isDark);
 
         // Configure Chart.js colors for dark mode
@@ -4406,10 +5559,12 @@ class MemoryDashboard {
     }
 
     /**
-     * Toggle between light and dark theme
+     * Toggle between light and dark theme. The result is saved as an explicit
+     * choice, so the dashboard stops following the system until 'system' is
+     * picked again in settings.
      */
     toggleTheme() {
-        const newTheme = this.settings.theme === 'dark' ? 'light' : 'dark';
+        const newTheme = this.resolveTheme() === 'dark' ? 'light' : 'dark';
         this.settings.theme = newTheme;
         this.applyTheme(newTheme);
         this.saveSettingsToStorage();
@@ -4423,33 +5578,55 @@ class MemoryDashboard {
      * Open settings modal
      */
     async openSettingsModal() {
-        const modal = document.getElementById('settingsModal');
+        // Ignore overlapping opens while the first one is loading.
+        if (this._settingsOpening) return;
+        this._settingsOpening = true;
+        try {
+            const modal = document.getElementById('settingsModal');
 
-        // Populate form with current settings
-        document.getElementById('themeSelect').value = this.settings.theme;
-        document.getElementById('viewDensity').value = this.settings.viewDensity;
-        document.getElementById('previewLines').value = this.settings.previewLines;
+            // Populate form with current settings
+            document.getElementById('themeSelect').value = this.settings.theme;
+            document.getElementById('viewDensity').value = this.settings.viewDensity;
+            document.getElementById('previewLines').value = this.settings.previewLines;
 
-        // Reset system info to loading state
-        this.resetSystemInfoLoadingState();
+            // A backup started from Settings closes the modal; unsaved edits stashed
+            // at that point are restored here instead of being lost. The stash is
+            // cleared only once the modal is visible: a second open during the
+            // loading wait below repopulates the form and would otherwise find no
+            // stash to re-apply.
+            if (this._settingsDraft) {
+                Object.entries(this._settingsDraft).forEach(([id, value]) => {
+                    const field = document.getElementById(id);
+                    if (field) field.value = value;
+                });
+            }
 
-        // Load system information and backup status
-        await Promise.all([
-            this.loadSystemInfo(),
-            this.checkBackupStatus()
-        ]);
+            // Reset system info to loading state
+            this.resetSystemInfoLoadingState();
 
-        this.openModal(modal);
+            // Load system information and backup status
+            await Promise.all([
+                this.loadSystemInfo(),
+                this.checkBackupStatus()
+            ]);
+
+            this.openModal(modal);
+            this._settingsDraft = null;
+        } finally {
+            this._settingsOpening = false;
+        }
     }
 
     /**
-     * Reset system info fields to loading state
+     * Reset system info fields to loading state. data-loading marks a field
+     * that has no value yet; the text cannot, since it is translated.
      */
     resetSystemInfoLoadingState() {
         Object.keys(MemoryDashboard.SYSTEM_INFO_CONFIG).forEach(id => {
             const element = document.getElementById(id);
             if (element) {
-                element.textContent = 'Loading...';
+                this.setTranslatedText(element, 'status.loading', 'Loading...');
+                element.dataset.loading = 'true';
             }
         });
     }
@@ -4486,7 +5663,8 @@ class MemoryDashboard {
                     }
                 }
 
-                element.textContent = config.formatter(value);
+                this.setValueText(element, config.formatter(value, this));
+                delete element.dataset.loading;
             });
 
             // Populate OAuth detail fields (conditionally shown when enabled)
@@ -4496,10 +5674,11 @@ class MemoryDashboard {
                 showRow('oauthBackendRow');
                 showRow('oauthClientsRow');
                 showRow('oauthTokensRow');
+                const notAvailable = this.t('modal.settings.system.notAvailable', 'N/A');
                 const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
-                setVal('settingsOAuthBackend', oauthData.storage_backend || 'N/A');
-                setVal('settingsOAuthClients', oauthData.registered_clients_count ?? 'N/A');
-                setVal('settingsOAuthTokens', oauthData.active_tokens_count ?? 'N/A');
+                setVal('settingsOAuthBackend', oauthData.storage_backend || notAvailable);
+                setVal('settingsOAuthClients', oauthData.registered_clients_count ?? notAvailable);
+                setVal('settingsOAuthTokens', oauthData.active_tokens_count ?? notAvailable);
             }
 
             // Log warnings for failed API calls
@@ -4517,8 +5696,9 @@ class MemoryDashboard {
             // Set all system info fields that are still in loading state to error
             Object.keys(MemoryDashboard.SYSTEM_INFO_CONFIG).forEach(id => {
                 const element = document.getElementById(id);
-                if (element && element.textContent === 'Loading...') {
-                    element.textContent = 'Error';
+                if (element && element.dataset.loading === 'true') {
+                    this.setTranslatedText(element, 'modal.settings.system.error', 'Error');
+                    delete element.dataset.loading;
                 }
             });
         }
@@ -4539,17 +5719,17 @@ class MemoryDashboard {
      * @param {number} seconds - Uptime in seconds
      * @returns {string} Formatted uptime string
      */
-    static formatUptime(seconds) {
+    formatUptime(seconds) {
         const days = Math.floor(seconds / 86400);
         const hours = Math.floor((seconds % 86400) / 3600);
         const minutes = Math.floor((seconds % 3600) / 60);
 
         const parts = [];
-        if (days > 0) parts.push(`${days}d`);
-        if (hours > 0) parts.push(`${hours}h`);
-        if (minutes > 0) parts.push(`${minutes}m`);
+        if (days > 0) parts.push(this.t('time.days', '{count}d', { count: days }));
+        if (hours > 0) parts.push(this.t('time.hours', '{count}h', { count: hours }));
+        if (minutes > 0) parts.push(this.t('time.minutes', '{count}m', { count: minutes }));
 
-        return parts.length > 0 ? parts.join(' ') : '< 1m';
+        return parts.length > 0 ? parts.join(' ') : this.t('time.underAMinute', '< 1m');
     }
 
     /**
@@ -4594,6 +5774,43 @@ class MemoryDashboard {
     }
 
     /**
+     * Initialize the Manage tab's sub-tabs (#1973): a click or the arrow,
+     * Home and End keys select a sub-tab.
+     */
+    initializeManageTabs() {
+        const tabs = Array.from(document.querySelectorAll('#manageView [role="tab"]'));
+        tabs.forEach((tab, index) => {
+            tab.addEventListener('click', () => this.switchManageTab(tab.id));
+            tab.addEventListener('keydown', (e) => {
+                let next = null;
+                if (e.key === 'ArrowRight') next = tabs[(index + 1) % tabs.length];
+                else if (e.key === 'ArrowLeft') next = tabs[(index - 1 + tabs.length) % tabs.length];
+                else if (e.key === 'Home') next = tabs[0];
+                else if (e.key === 'End') next = tabs[tabs.length - 1];
+                if (!next) return;
+                e.preventDefault();
+                this.switchManageTab(next.id);
+                next.focus();
+            });
+        });
+    }
+
+    /**
+     * Show one Manage section and hide the others.
+     * @param {string} tabId - id of the sub-tab button to select
+     */
+    switchManageTab(tabId) {
+        document.querySelectorAll('#manageView [role="tab"]').forEach(tab => {
+            const selected = tab.id === tabId;
+            tab.classList.toggle('active', selected);
+            tab.setAttribute('aria-selected', String(selected));
+            tab.tabIndex = selected ? 0 : -1;
+            const panel = document.getElementById(tab.getAttribute('aria-controls'));
+            if (panel) panel.hidden = !selected;
+        });
+    }
+
+    /**
      * Switch settings tab
      * @param {string} tabName - Tab name (preferences, environment, system, backup)
      */
@@ -4628,6 +5845,11 @@ class MemoryDashboard {
         // Load credentials when switching to credentials tab
         if (tabName === 'credentials') {
             this.loadCredentials();
+        }
+
+        // Load the configured quality settings when switching to quality tab
+        if (tabName === 'quality') {
+            this.loadQualitySettings();
         }
 
         // Load server status + auto-check for updates when switching to server tab
@@ -4703,10 +5925,12 @@ class MemoryDashboard {
                         // account_id is not masked but keep consistent UX
                     }
                     input.type = 'text';
-                    btn.textContent = '🙈';
+                    btn.dataset.i18n = 'common.hide'; // keeps the label right across language switches
+                    btn.textContent = this.t('common.hide', 'Hide');
                 } else {
                     input.type = 'password';
-                    btn.textContent = '👁';
+                    btn.dataset.i18n = 'common.show';
+                    btn.textContent = this.t('common.show', 'Show');
                 }
             });
         });
@@ -4734,6 +5958,11 @@ class MemoryDashboard {
         if (saveBtn) {
             saveBtn.addEventListener('click', () => this.saveCloudflareCredentials());
         }
+
+        // Quality tab Save & Restart button
+        document.getElementById('qualitySaveBtn')?.addEventListener('click', () => {
+            this.saveQualitySettings();
+        });
     }
 
     /**
@@ -4746,36 +5975,41 @@ class MemoryDashboard {
         const testBtn = document.getElementById('credTestBtn');
 
         if (!tokenVal || !accountVal) {
-            this._showCredResult('error', '⚠️ API Token and Account ID are required.');
+            this._showCredResult('error', this.t('settings.credentials.required', 'API Token and Account ID are required.'));
             return;
         }
 
         testBtn.disabled = true;
-        testBtn.textContent = 'Testing…';
+        testBtn.textContent = this.t('settings.credentials.testing', 'Testing…');
         if (resultEl) { resultEl.style.display = 'none'; }
 
         try {
-            const data = await this.apiCall('/config/credentials/test', {
-                method: 'POST',
-                body: JSON.stringify({ api_token: tokenVal, account_id: accountVal })
+            // apiCall(endpoint, method, data) — not a fetch-style options object (#1839).
+            const data = await this.apiCall('/config/credentials/test', 'POST', {
+                api_token: tokenVal,
+                account_id: accountVal,
             });
 
             if (data.valid) {
-                const expires = data.expires_on
-                    ? ` · Expires ${new Date(data.expires_on).toLocaleDateString()}`
-                    : '';
-                this._showCredResult('success', `✓ Token active${expires}`);
+                const message = data.expires_on
+                    ? this.t(
+                        'settings.credentials.tokenActiveExpires',
+                        '✓ Token active · Expires {date}',
+                        { date: new Date(data.expires_on).toLocaleDateString() }
+                    )
+                    : this.t('settings.credentials.tokenActive', '✓ Token active');
+                this._showCredResult('success', message);
                 this._credTestedToken = tokenVal;
             } else {
-                this._showCredResult('error', `✗ ${data.error || 'Invalid token'}`);
+                this._showCredResult('error', `✗ ${data.error || this.t('settings.credentials.invalidToken', 'Invalid token')}`);
                 this._credTestedToken = null;
             }
         } catch (e) {
-            this._showCredResult('error', `✗ Request failed: ${e.message}`);
+            this._showCredResult('error', this.t('settings.credentials.requestFailed', '✗ Request failed: {error}', { error: e.message }));
             this._credTestedToken = null;
         } finally {
             testBtn.disabled = false;
-            testBtn.textContent = 'Test Connection';
+            testBtn.textContent = this.t('settings.credentials.testButton', 'Test Connection');
             this._updateCredSaveBtn();
         }
     }
@@ -4791,38 +6025,126 @@ class MemoryDashboard {
         const saveBtn = document.getElementById('credSaveBtn');
 
         if (!this._credTestedToken || this._credTestedToken !== tokenVal) {
-            this._showCredResult('error', '⚠️ Run "Test Connection" first.');
+            this._showCredResult('error', this.t('settings.credentials.testFirst', 'Run "Test Connection" first.'));
             return;
         }
 
         saveBtn.disabled = true;
-        saveBtn.textContent = 'Saving…';
+        saveBtn.textContent = this.t('settings.quality.saving', 'Saving…');
 
         try {
             const syncOwnerVal = (document.getElementById('cred-sync-owner')?.value || 'http');
-            await this.apiCall('/config/credentials', {
-                method: 'POST',
-                body: JSON.stringify({
-                    api_token: tokenVal,
-                    account_id: accountVal,
-                    d1_database_id: d1Val,
-                    vectorize_index: vectorizeVal,
-                    sync_owner: syncOwnerVal,
-                    tested_token: this._credTestedToken,
-                })
+            await this.apiCall('/config/credentials', 'POST', {
+                api_token: tokenVal,
+                account_id: accountVal,
+                d1_database_id: d1Val,
+                vectorize_index: vectorizeVal,
+                sync_owner: syncOwnerVal,
+                tested_token: this._credTestedToken,
             });
-            this._showCredResult('success', '✓ Credentials saved. Server restarting…');
+            this._showCredResult('success', this.t('settings.credentials.saved', '✓ Credentials saved. Server restarting…'));
             this.closeModal(document.getElementById('settingsModal'));
             this.showRestartOverlay();
         } catch (e) {
-            this._showCredResult('error', `✗ Save failed: ${e.message}`);
+            this._showCredResult('error', this.t('settings.quality.saveFailed', '✗ Save failed: {error}', { error: e.message }));
             saveBtn.disabled = false;
-            saveBtn.textContent = 'Save & Restart';
+            saveBtn.textContent = this.t('settings.quality.save', 'Save & Restart');
         }
     }
 
     _showCredResult(type, message) {
         const el = document.getElementById('credTestResult');
+        if (!el) return;
+        el.className = `cred-test-result cred-test-${type}`;
+        el.textContent = message;
+        el.style.display = 'block';
+    }
+
+    /**
+     * Load the configured quality provider and boost flag into the Quality tab.
+     * Values come from GET /api/config/env, so the tab shows what the server runs with.
+     */
+    async loadQualitySettings() {
+        const resultEl = document.getElementById('qualitySaveResult');
+        if (resultEl) resultEl.style.display = 'none';
+
+        // Nothing can be edited or saved until the configured values are in,
+        // otherwise Save would write the HTML defaults over them
+        const providerSelect = document.getElementById('quality-provider');
+        const boostCheckbox = document.getElementById('quality-boost-enabled');
+        const saveBtn = document.getElementById('qualitySaveBtn');
+        [providerSelect, boostCheckbox, saveBtn].forEach(el => { if (el) el.disabled = true; });
+
+        try {
+            const config = await this.apiCall('/config/env');
+            const params = Object.fromEntries(
+                config.categories.flatMap(category => category.parameters).map(param => [param.key, param])
+            );
+            const provider = params.MCP_QUALITY_AI_PROVIDER;
+            const boost = params.MCP_QUALITY_BOOST_ENABLED;
+
+            const providerValue = (provider?.value || 'local').toLowerCase();
+            const option = Array.from(providerSelect?.options || []).find(opt => opt.value === providerValue);
+            if (providerSelect) {
+                // A provider the dropdown does not offer (e.g. gemini set in .env) is left as it is on save
+                providerSelect.disabled = !option;
+                providerSelect.value = providerValue;
+            }
+
+            // Same spellings as safe_get_bool_env(); unset means off, the server default
+            if (boostCheckbox) {
+                boostCheckbox.checked = ['true', '1', 'yes', 'on', 'enabled']
+                    .includes((boost?.value || '').toLowerCase().trim());
+                boostCheckbox.disabled = false;
+            }
+            if (saveBtn) saveBtn.disabled = false;
+
+            const info = document.getElementById('current-provider-info');
+            if (info) info.textContent = option ? option.textContent : providerValue;
+        } catch (e) {
+            console.warn('Failed to load quality settings:', e);
+            this._showQualityResult('error', this.t(
+                'settings.quality.loadFailed',
+                '✗ Could not load the current settings: {error}. Reopen this tab to retry.',
+                { error: e.message }
+            ));
+        }
+    }
+
+    /**
+     * POST /api/config/quality — persist the Quality tab and restart.
+     */
+    async saveQualitySettings() {
+        const saveBtn = document.getElementById('qualitySaveBtn');
+        const providerSelect = document.getElementById('quality-provider');
+        const settings = {
+            MCP_QUALITY_BOOST_ENABLED: document.getElementById('quality-boost-enabled')?.checked ? 'true' : 'false',
+        };
+        if (providerSelect && !providerSelect.disabled) {
+            settings.MCP_QUALITY_AI_PROVIDER = providerSelect.value || 'local';
+        }
+
+        saveBtn.disabled = true;
+        saveBtn.textContent = this.t('settings.quality.saving', 'Saving…');
+
+        try {
+            await this.apiCall('/config/quality', 'POST', { settings });
+            this.closeModal(document.getElementById('settingsModal'));
+            this.showRestartOverlay();
+        } catch (e) {
+            this._showQualityResult('error', this.t(
+                'settings.quality.saveFailed',
+                '✗ Save failed: {error}',
+                { error: e.message }
+            ));
+        } finally {
+            saveBtn.disabled = false;
+            saveBtn.textContent = this.t('settings.quality.save', 'Save & Restart');
+        }
+    }
+
+    _showQualityResult(type, message) {
+        const el = document.getElementById('qualitySaveResult');
         if (!el) return;
         el.className = `cred-test-result cred-test-${type}`;
         el.textContent = message;
@@ -4855,7 +6177,7 @@ class MemoryDashboard {
                             <div class="env-param-row">
                                 <div class="env-param-key">
                                     <strong>${this.escapeHtml(param.key)}</strong>
-                                    ${param.sensitive ? '<span class="sensitive-badge">🔒 Sensitive</span>' : ''}
+                                    ${param.sensitive ? this.staticTextHtml('span', 'sensitive-badge', 'modal.settings.env.sensitive', 'Sensitive') : ''}
                                 </div>
                                 <div class="env-param-value ${param.sensitive ? 'masked' : ''}">
                                     ${this.renderParamValue(param)}
@@ -4876,7 +6198,7 @@ class MemoryDashboard {
 
         } catch (error) {
             console.error('Failed to load environment config:', error);
-            container.innerHTML = '<p class="error">Failed to load configuration</p>';
+            container.innerHTML = this.staticTextHtml('p', 'error', 'modal.settings.env.loadFailed', 'Failed to load configuration');
         }
     }
 
@@ -4887,7 +6209,7 @@ class MemoryDashboard {
      */
     renderParamValue(param) {
         if (!param.value) {
-            return '<span class="env-value-empty">(not set)</span>';
+            return this.staticTextHtml('span', 'env-value-empty', 'modal.settings.env.notSet', '(not set)');
         }
 
         if (param.sensitive) {
@@ -4896,11 +6218,14 @@ class MemoryDashboard {
 
         if (param.type === 'boolean') {
             const isTrue = param.value === 'true' || param.value === true;
-            return `<span class="env-value-boolean ${isTrue ? 'true' : 'false'}">${isTrue ? '✓ Enabled' : '✗ Disabled'}</span>`;
+            return isTrue
+                ? this.staticTextHtml('span', 'env-value-boolean true', 'modal.settings.env.enabled', '✓ Enabled')
+                : this.staticTextHtml('span', 'env-value-boolean false', 'modal.settings.env.disabled', '✗ Disabled');
         }
 
         if (param.choices && param.choices.length > 0) {
-            return `<code class="env-value">${this.escapeHtml(param.value)}</code> <span class="env-choices">(options: ${param.choices.map(c => this.escapeHtml(c)).join(', ')})</span>`;
+            const options = this.t('modal.settings.env.options', '(options: {options})', { options: param.choices.join(', ') });
+            return `<code class="env-value">${this.escapeHtml(param.value)}</code> <span class="env-choices">${this.escapeHtml(options)}</span>`;
         }
 
         return `<code class="env-value">${this.escapeHtml(param.value)}</code>`;
@@ -4911,7 +6236,7 @@ class MemoryDashboard {
      */
     async copyEnvironmentConfig() {
         if (!this.currentEnvConfig) {
-            this.showToast('No configuration loaded', 'error');
+            this.showToast(this.t('modal.settings.env.noConfig', 'No configuration loaded'), 'error');
             return;
         }
 
@@ -4942,10 +6267,10 @@ class MemoryDashboard {
 
         try {
             await navigator.clipboard.writeText(configText);
-            this.showToast('Configuration copied to clipboard', 'success');
+            this.showToast(this.t('modal.settings.env.copied', 'Configuration copied to clipboard'), 'success');
         } catch (error) {
             console.error('Failed to copy:', error);
-            this.showToast('Failed to copy to clipboard', 'error');
+            this.showToast(this.t('toast.copyFailed', 'Failed to copy to clipboard'), 'error');
         }
     }
 
@@ -4960,10 +6285,132 @@ class MemoryDashboard {
             await this.loadTagSelectOptions();
             await this.loadTagManagementStats();
             await this.loadUntaggedCount();
+            await this.loadOntology();
         } catch (error) {
             console.error('Failed to load manage data:', error);
             this.showToast(this.t('toast.loadManageFail', 'Failed to load management data'), 'error');
         }
+    }
+
+    /**
+     * Load the ontology overlay (#1897): the type selects and the stored-entries table.
+     */
+    async loadOntology() {
+        const container = document.getElementById('ontologyStoredContainer');
+        if (!container) return;
+        try {
+            const data = await this.apiCall('/ontology');
+            document.getElementById('ontologyForms').style.display = data.writable ? '' : 'none';
+            document.getElementById('ontologyReadOnly').style.display = data.writable ? 'none' : '';
+            const types = data.memory_types.map(t => t.name);
+            this.fillOntologySelect('ontologyTypeParent', data.memory_types.filter(t => !t.parent).map(t => t.name));
+            this.fillOntologySelect('ontologyRetentionType', types);
+            this.renderOntologyStored(data.stored, data.writable);
+        } catch (error) {
+            console.error('Failed to load ontology:', error);
+            container.innerHTML = `<p class="error" data-i18n="manage.ontology.loadFailed">${this.escapeHtml(this.t('manage.ontology.loadFailed', 'Failed to load the ontology'))}</p>`;
+        }
+    }
+
+    /**
+     * Replace a select's options after its first (placeholder) option.
+     */
+    fillOntologySelect(id, names) {
+        const select = document.getElementById(id);
+        if (!select) return;
+        // Keep the user's choice across reloads (a language switch re-renders the section).
+        const selected = select.value;
+        while (select.options.length > 1) select.remove(1);
+        names.forEach(name => select.add(new Option(name, name)));
+        if (names.includes(selected)) select.value = selected;
+    }
+
+    /**
+     * One line of detail for a stored overlay row.
+     */
+    ontologyDetail(row) {
+        const p = row.payload || {};
+        if (row.kind === 'memory_type') return row.parent || '';
+        if (row.kind === 'retention') return this.t('manage.ontology.days', '{days} days', { days: p.days });
+        if (row.kind === 'relationship') return Array.isArray(p.valid_patterns) ? p.valid_patterns.join(', ') : '';
+        return `${p.relationship} (${p.confidence})`;
+    }
+
+    renderOntologyStored(rows, writable) {
+        const container = document.getElementById('ontologyStoredContainer');
+        if (!rows.length) {
+            container.innerHTML = `<p class="text-neutral-600" data-i18n="manage.ontology.empty">${this.escapeHtml(this.t('manage.ontology.empty', 'Nothing stored yet. Built-in types and types from MCP_CUSTOM_MEMORY_TYPES are not listed here.'))}</p>`;
+            return;
+        }
+        const th = (key, fallback) => `<th data-i18n="${key}">${this.escapeHtml(this.t(key, fallback))}</th>`;
+        let html = '<table class="tag-stats-table"><thead><tr>';
+        html += th('manage.ontology.column.kind', 'Kind') + th('manage.ontology.column.name', 'Name')
+            + th('manage.ontology.column.detail', 'Details');
+        if (writable) html += th('manage.tags.column.actions', 'Actions');
+        html += '</tr></thead><tbody>';
+        rows.forEach(row => {
+            html += `<tr><td>${this.escapeHtml(row.kind)}</td><td class="tag-name">${this.escapeHtml(row.key)}</td>`;
+            html += `<td>${this.escapeHtml(this.ontologyDetail(row))}</td>`;
+            if (writable) {
+                html += `<td class="tag-actions"><button class="tag-action-btn danger" data-kind="${this.escapeHtml(row.kind)}" data-key="${this.escapeHtml(row.key)}" data-i18n="manage.ontology.remove">${this.escapeHtml(this.t('manage.ontology.remove', 'Remove'))}</button></td>`;
+            }
+            html += '</tr>';
+        });
+        container.innerHTML = html + '</tbody></table>';
+        // Assigned, not added: the table re-renders on every visit and language switch.
+        container.onclick = (e) => {
+            const button = e.target.closest('[data-kind]');
+            if (button) this.handleRemoveOntologyEntry(button.dataset.kind, button.dataset.key);
+        };
+    }
+
+    async ontologyWrite(endpoint, method, body) {
+        try {
+            await this.apiCall(endpoint, method, body);
+            this.showToast(this.t('toast.ontologyUpdated', 'Ontology updated'), 'success');
+            await this.loadOntology();
+            // The search filter and memory forms list the types too (loaded at startup).
+            await this.loadMemoryTypes();
+            return true;
+        } catch (error) {
+            console.error('Ontology write failed:', error);
+            this.showToast(error.message || this.t('toast.operationFailed', 'Operation failed'), 'error');
+            return false;
+        }
+    }
+
+    async handleAddMemoryType() {
+        const name = document.getElementById('ontologyTypeName');
+        const parent = document.getElementById('ontologyTypeParent').value || null;
+        if (!name.value.trim()) return;
+        if (await this.ontologyWrite('/ontology/memory-types', 'POST', { name: name.value.trim(), parent })) {
+            name.value = '';
+        }
+    }
+
+    async handleSetRetention() {
+        const type = document.getElementById('ontologyRetentionType').value;
+        const raw = document.getElementById('ontologyRetentionDays').value.trim();
+        const days = Number(raw);
+        if (!type || !raw) return;
+        // Number(), not parseInt(): "30.5" and "1e2" must not turn into 30 and 1.
+        if (!Number.isInteger(days) || days < 1 || days > 3650) {
+            this.showToast(this.t('manage.ontology.retention.invalid', 'Enter a whole number of days from 1 to 3650.'), 'error');
+            return;
+        }
+        await this.ontologyWrite(`/ontology/retention/${encodeURIComponent(type)}`, 'PUT', { days });
+    }
+
+    async handleRemoveOntologyEntry(kind, key) {
+        const paths = {
+            memory_type: () => `/ontology/memory-types/${encodeURIComponent(key)}`,
+            retention: () => `/ontology/retention/${encodeURIComponent(key)}`,
+            relationship: () => `/ontology/relationships/${encodeURIComponent(key)}`,
+            type_pattern: () => '/ontology/type-patterns/' + key.split(' → ').map(encodeURIComponent).join('/'),
+        };
+        if (!paths[kind]) return;
+        if (!confirm(this.t('manage.ontology.removeConfirm', 'Remove {name}? Stored memories and edges keep it.', { name: key }))) return;
+        await this.ontologyWrite(paths[kind](), 'DELETE');
     }
 
     /**
@@ -4973,12 +6420,13 @@ class MemoryDashboard {
         try {
             const data = await this.apiCall('/manage/untagged/count');
             const count = data.count || 0;
-            const countSpan = document.getElementById('untaggedCount');
             const card = document.getElementById('deleteUntaggedCard');
-
-            if (countSpan) {
-                countSpan.textContent = count;
-            }
+            this.setCountedText(
+                document.getElementById('untaggedCount'),
+                'manage.bulk.deleteUntagged.desc',
+                'Remove memories without any tags ({count} found)',
+                count
+            );
             if (card) {
                 card.style.display = count > 0 ? '' : 'none';
             }
@@ -4995,6 +6443,7 @@ class MemoryDashboard {
             const data = await this.apiCall('/manage/tags/stats');
             const select = document.getElementById('deleteTagSelect');
             if (!select) return;
+            const selected = select.value;
 
             // Clear existing options except the first
             while (select.children.length > 1) {
@@ -5009,6 +6458,7 @@ class MemoryDashboard {
                 option.dataset.count = tagStat.count;  // Store count in data attribute
                 select.appendChild(option);
             });
+            if (data.tags.some(tagStat => tagStat.tag === selected)) select.value = selected;
         } catch (error) {
             console.error('Failed to load tag options:', error);
         }
@@ -5026,7 +6476,7 @@ class MemoryDashboard {
             this.renderTagManagementTable(data);
         } catch (error) {
             console.error('Failed to load tag management stats:', error);
-            container.innerHTML = '<p class="error">Failed to load tag statistics</p>';
+            container.innerHTML = `<p class="error" data-i18n="manage.tags.loadFailed">${this.escapeHtml(this.t('manage.tags.loadFailed', 'Failed to load tag statistics'))}</p>`;
         }
     }
 
@@ -5037,28 +6487,52 @@ class MemoryDashboard {
         const container = document.getElementById('tagManagementContainer');
         if (!container) return;
 
-        let html = '<table class="tag-stats-table">';
+        const minimum = this.tagManagementMinCount ?? 2;
+        let html = '<div class="tag-management-filter">';
+        html += `<label for="tagManagementMinCount" data-i18n="manage.tags.minimumCount">${this.escapeHtml(this.t('manage.tags.minimumCount', 'Show tags used at least N times'))}</label> `;
+        html += `<input id="tagManagementMinCount" class="form-control" style="max-width: 6rem; display: inline-block;" type="number" min="1" step="1" value="${minimum}">`;
+        html += '<p class="tag-management-count" aria-live="polite"></p></div>';
+        html += '<table class="tag-stats-table">';
         html += '<thead><tr>';
-        html += '<th>Tag</th>';
-        html += '<th>Count</th>';
-        html += '<th>Actions</th>';
-        html += '</tr></thead><tbody>';
-
-        data.tags.forEach(tagStat => {
-        html += '<tr>';
-        html += `<td class="tag-name">${this.escapeHtml(tagStat.tag)}</td>`;
-        html += `<td class="tag-count">${tagStat.count}</td>`;
-        html += '<td class="tag-actions">';
-        html += `<button class="tag-action-btn" data-action="rename-tag" data-tag="${this.escapeHtml(tagStat.tag)}">Rename</button>`;
-        html += `<button class="tag-action-btn danger" data-action="delete-tag" data-tag="${this.escapeHtml(tagStat.tag)}" data-count="${tagStat.count}">Delete</button>`;
-        html += '</td></tr>';
-        });
-
-        html += '</tbody></table>';
+        html += `<th data-i18n="manage.tags.column.tag">${this.escapeHtml(this.t('manage.tags.column.tag', 'Tag'))}</th>`;
+        html += `<th data-i18n="manage.tags.column.count">${this.escapeHtml(this.t('manage.tags.column.count', 'Count'))}</th>`;
+        html += `<th data-i18n="manage.tags.column.actions">${this.escapeHtml(this.t('manage.tags.column.actions', 'Actions'))}</th>`;
+        html += '</tr></thead><tbody></tbody></table>';
         container.innerHTML = html;
 
-        // Add event listeners for tag actions
-        container.addEventListener('click', (e) => {
+        const input = container.querySelector('#tagManagementMinCount');
+        const body = container.querySelector('tbody');
+        const summary = container.querySelector('.tag-management-count');
+        const renderRows = () => {
+            const tags = data.tags.filter(tagStat => tagStat.count >= (this.tagManagementMinCount ?? 2));
+            body.innerHTML = tags.map(tagStat => {
+                let row = '<tr>';
+                row += `<td class="tag-name">${this.escapeHtml(tagStat.tag)}</td>`;
+                row += `<td class="tag-count">${tagStat.count}</td>`;
+                row += '<td class="tag-actions">';
+                row += `<button class="tag-action-btn" data-action="rename-tag" data-tag="${this.escapeHtml(tagStat.tag)}" data-i18n="manage.tags.rename">${this.escapeHtml(this.t('manage.tags.rename', 'Rename'))}</button>`;
+                row += `<button class="tag-action-btn danger" data-action="delete-tag" data-tag="${this.escapeHtml(tagStat.tag)}" data-count="${tagStat.count}" data-i18n="manage.tags.delete">${this.escapeHtml(this.t('manage.tags.delete', 'Delete'))}</button>`;
+                return row + '</td></tr>';
+            }).join('');
+            summary.textContent = this.t('manage.tags.showingCount', 'Showing {shown} of {total} tags', { shown: tags.length, total: data.tags.length });
+        };
+        // Update just the rows while typing, so the input keeps its focus.
+        input.oninput = () => {
+            const value = Number(input.value);
+            if (!Number.isInteger(value) || value < 1) return;
+            this.tagManagementMinCount = value;
+            renderRows();
+        };
+        input.onchange = () => {
+            const value = Number(input.value);
+            this.tagManagementMinCount = Number.isFinite(value) ? Math.max(1, Math.floor(value)) : 1;
+            input.value = String(this.tagManagementMinCount);
+            renderRows();
+        };
+        renderRows();
+
+        // Assigned, not added: the table re-renders on every visit and language switch.
+        container.onclick = (e) => {
             const button = e.target.closest('[data-action]');
             if (!button) return;
 
@@ -5071,7 +6545,7 @@ class MemoryDashboard {
                 const count = parseInt(button.dataset.count, 10);
                 this.deleteTag(tag, count);
             }
-        });
+        };
     }
 
     /**
@@ -5094,7 +6568,16 @@ class MemoryDashboard {
             return;
         }
 
-        this.setLoading(true);
+        this._clearOperationError('bulk-delete-tag');
+        // No page overlay: the island shows the deletion, the button shows it is running.
+        const deleteBtn = document.getElementById('deleteByTagBtn');
+        if (deleteBtn) deleteBtn.disabled = true;
+        this._reportOperation('bulk-delete-tag', {
+            state: 'busy',
+            progress: 'unknown',
+            label: { key: 'manage.bulk.deleteTag.title', fallback: 'Delete by Tag' },
+            text: { key: 'manage.bulk.deleting', fallback: 'Deleting memories' },
+        });
         try {
             const result = await this.apiCall('/manage/bulk-delete', 'POST', {
                     tag: tag,
@@ -5103,16 +6586,25 @@ class MemoryDashboard {
 
             if (result.success) {
                 this.showToast(result.message, 'success');
+                this.statusIsland?.clear('bulk-delete-tag');
                 await this.loadManageData(); // Refresh data
                 await this.loadDashboardData(); // Refresh dashboard stats
             } else {
-                this.showToast(result.message || 'Operation failed', 'error');
+                this._reportOperationError(
+                    'bulk-delete-tag',
+                    (result.message ? { fallback: result.message } : { key: 'toast.operationFailed', fallback: 'Operation failed' }),
+                    { key: 'manage.bulk.deleteTag.title', fallback: 'Delete by Tag' }
+                );
             }
         } catch (error) {
             console.error('Bulk delete failed:', error);
-            this.showToast(this.t('toast.bulkDeleteFailed', 'Bulk delete operation failed'), 'error');
+            this._reportOperationError(
+                'bulk-delete-tag',
+                { key: 'toast.bulkDeleteFailed', fallback: 'Bulk delete operation failed' },
+                { key: 'manage.bulk.deleteTag.title', fallback: 'Delete by Tag' }
+            );
         } finally {
-            this.setLoading(false);
+            if (deleteBtn) deleteBtn.disabled = false;
         }
     }
 
@@ -5124,22 +6616,40 @@ class MemoryDashboard {
             return;
         }
 
-        this.setLoading(true);
+        this._clearOperationError('cleanup-duplicates');
+        // No page overlay: the island shows the cleanup, the button shows it is running.
+        const cleanupBtn = document.getElementById('cleanupDuplicatesBtn');
+        if (cleanupBtn) cleanupBtn.disabled = true;
+        this._reportOperation('cleanup-duplicates', {
+            state: 'busy',
+            progress: 'unknown',
+            label: { key: 'manage.bulk.cleanup.title', fallback: 'Cleanup Duplicates' },
+            text: { key: 'manage.bulk.deleting', fallback: 'Deleting memories' },
+        });
         try {
             const result = await this.apiCall('/manage/cleanup-duplicates', 'POST');
 
             if (result.success) {
                 this.showToast(result.message, 'success');
+                this.statusIsland?.clear('cleanup-duplicates');
                 await this.loadManageData();
                 await this.loadDashboardData();
             } else {
-                this.showToast(result.message || 'Operation failed', 'error');
+                this._reportOperationError(
+                    'cleanup-duplicates',
+                    (result.message ? { fallback: result.message } : { key: 'toast.operationFailed', fallback: 'Operation failed' }),
+                    { key: 'manage.bulk.cleanup.title', fallback: 'Cleanup Duplicates' }
+                );
             }
         } catch (error) {
             console.error('Cleanup duplicates failed:', error);
-            this.showToast(this.t('toast.cleanupFailed', 'Cleanup operation failed'), 'error');
+            this._reportOperationError(
+                'cleanup-duplicates',
+                { key: 'toast.cleanupFailed', fallback: 'Cleanup operation failed' },
+                { key: 'manage.bulk.cleanup.title', fallback: 'Cleanup Duplicates' }
+            );
         } finally {
-            this.setLoading(false);
+            if (cleanupBtn) cleanupBtn.disabled = false;
         }
     }
 
@@ -5159,7 +6669,16 @@ class MemoryDashboard {
             return;
         }
 
-        this.setLoading(true);
+        this._clearOperationError('bulk-delete-date');
+        // No page overlay: the island shows the deletion, the button shows it is running.
+        const deleteDateBtn = document.getElementById('deleteByDateBtn');
+        if (deleteDateBtn) deleteDateBtn.disabled = true;
+        this._reportOperation('bulk-delete-date', {
+            state: 'busy',
+            progress: 'unknown',
+            label: { key: 'manage.bulk.deleteDate.title', fallback: 'Delete by Date' },
+            text: { key: 'manage.bulk.deleting', fallback: 'Deleting memories' },
+        });
         try {
             const result = await this.apiCall('/manage/bulk-delete', 'POST', {
                     before_date: date
@@ -5167,16 +6686,25 @@ class MemoryDashboard {
 
             if (result.success) {
                 this.showToast(result.message, 'success');
+                this.statusIsland?.clear('bulk-delete-date');
                 await this.loadManageData();
                 await this.loadDashboardData();
             } else {
-                this.showToast(result.message || 'Operation failed', 'error');
+                this._reportOperationError(
+                    'bulk-delete-date',
+                    (result.message ? { fallback: result.message } : { key: 'toast.operationFailed', fallback: 'Operation failed' }),
+                    { key: 'manage.bulk.deleteDate.title', fallback: 'Delete by Date' }
+                );
             }
         } catch (error) {
             console.error('Bulk delete by date failed:', error);
-            this.showToast(this.t('toast.bulkDeleteFailed', 'Bulk delete operation failed'), 'error');
+            this._reportOperationError(
+                'bulk-delete-date',
+                { key: 'toast.bulkDeleteFailed', fallback: 'Bulk delete operation failed' },
+                { key: 'manage.bulk.deleteDate.title', fallback: 'Delete by Date' }
+            );
         } finally {
-            this.setLoading(false);
+            if (deleteDateBtn) deleteDateBtn.disabled = false;
         }
     }
 
@@ -5185,49 +6713,53 @@ class MemoryDashboard {
      */
     async handleDeleteUntagged() {
         // Get current count
-        const countSpan = document.getElementById('untaggedCount');
-        const count = parseInt(countSpan?.textContent || '0', 10);
+        const countEl = document.getElementById('untaggedCount');
+        const count = parseInt(countEl?.dataset.count || '0', 10);
 
         if (count === 0) {
-            this.showToast('No untagged memories to delete', 'info');
+            this.showToast(this.t('toast.noUntaggedMemories', 'No untagged memories to delete'), 'info');
             return;
         }
 
-        if (!await this.confirmBulkOperation(`Delete ${count} memories without tags?`)) {
+        if (!await this.confirmBulkOperation(this.t('manage.bulk.deleteUntagged.confirm', 'Delete {count} memories without tags?', { count }))) {
             return;
         }
 
-        this.setLoading(true);
+        this._clearOperationError('delete-untagged');
+        // No page overlay: the island shows the deletion, the button shows it is running.
+        const untaggedBtn = document.getElementById('deleteUntaggedBtn');
+        if (untaggedBtn) untaggedBtn.disabled = true;
+        this._reportOperation('delete-untagged', {
+            state: 'busy',
+            progress: 'unknown',
+            label: { key: 'manage.bulk.deleteUntagged.title', fallback: 'Delete Untagged' },
+            text: { key: 'manage.bulk.deleting', fallback: 'Deleting memories' },
+        });
         try {
             const result = await this.apiCall(`/manage/delete-untagged?confirm_count=${count}`, 'POST');
 
             if (result.success) {
                 this.showToast(result.message, 'success');
+                this.statusIsland?.clear('delete-untagged');
                 await this.loadManageData();
                 await this.loadDashboardData();
             } else {
-                this.showToast(result.message || 'Operation failed', 'error');
+                this._reportOperationError(
+                    'delete-untagged',
+                    (result.message ? { fallback: result.message } : { key: 'toast.operationFailed', fallback: 'Operation failed' }),
+                    { key: 'manage.bulk.deleteUntagged.title', fallback: 'Delete Untagged' }
+                );
             }
         } catch (error) {
             console.error('Delete untagged failed:', error);
-            this.showToast('Delete untagged operation failed', 'error');
+            this._reportOperationError(
+                'delete-untagged',
+                { key: 'toast.deleteUntaggedFailed', fallback: 'Delete untagged operation failed' },
+                { key: 'manage.bulk.deleteUntagged.title', fallback: 'Delete Untagged' }
+            );
         } finally {
-            this.setLoading(false);
+            if (untaggedBtn) untaggedBtn.disabled = false;
         }
-    }
-
-    /**
-     * Handle database optimization
-     */
-    async handleOptimizeDatabase() {
-        this.showToast(this.t('toast.dbOptimizeTodo', 'Database optimization not yet implemented'), 'warning');
-    }
-
-    /**
-     * Handle index rebuild
-     */
-    async handleRebuildIndex() {
-        this.showToast(this.t('toast.indexRebuildTodo', 'Index rebuild not yet implemented'), 'warning');
     }
 
     /**
@@ -5287,7 +6819,9 @@ class MemoryDashboard {
             this.updateElementText('analyticsTotalMemories', data.total_memories || 0);
             this.updateElementText('analyticsThisWeek', data.memories_this_week || 0);
             this.updateElementText('analyticsUniqueTags', data.unique_tags || 0);
-            this.updateElementText('analyticsDbSize', data.database_size_mb ?
+            // 0.0 is a real size for a near-empty database and rounds down to 0;
+            // only null/undefined mean the backend did not report a size.
+            this.updateElementText('analyticsDbSize', data.database_size_mb != null ?
                 `${data.database_size_mb.toFixed(1)} MB` : 'N/A');
         } catch (error) {
             console.error('Failed to load analytics overview:', error);
@@ -5308,7 +6842,7 @@ class MemoryDashboard {
             this.renderMemoryGrowthChart(container, data);
         } catch (error) {
             console.error('Failed to load memory growth:', error);
-            container.innerHTML = '<p class="error">Failed to load growth chart</p>';
+            container.innerHTML = `<p class="error" data-i18n="analytics.growthLoadFailed">${this.t('analytics.growthLoadFailed', 'Failed to load growth chart')}</p>`;
         }
     }
 
@@ -5317,33 +6851,46 @@ class MemoryDashboard {
      */
     renderMemoryGrowthChart(container, data) {
         if (!data.data_points || data.data_points.length === 0) {
-            container.innerHTML = '<p>No growth data available</p>';
+            container.innerHTML = `<p data-i18n="analytics.noGrowthData">${this.t('analytics.noGrowthData', 'No growth data available')}</p>`;
             return;
         }
 
-        // Find max count for scaling
-        const recentPoints = data.data_points.slice(-10);
-        const maxCount = Math.max(...recentPoints.map(p => p.count), 1);
+        // One line: the running total per period, the latest point carries the accent.
+        const points = data.data_points.slice(-12);
+        const totals = points.map(p => Number(p.cumulative) || 0);
+        const max = Math.max(...totals, 1);
+        // Draw at the container's content width (no padding, no floor) so the SVG is not
+        // scaled and the 11px axis labels stay 11px on phones too. 600 only if hidden.
+        const cs = getComputedStyle(container);
+        const contentWidth = container.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+        const W = contentWidth > 0 ? Math.round(contentWidth) : 600, H = 220, L = 8, R = 48, T = 16, B = 28;
+        // Below ~360px the two period labels would overlap; keep only the current one.
+        const showFirstLabel = W >= 360 && points.length > 1;
+        const x = i => L + (points.length === 1 ? (W - L - R) : i * (W - L - R) / (points.length - 1));
+        const y = v => T + (H - T - B) * (1 - v / max);
+        const label = p => this.escapeHtml(p.label || p.date || '');
 
-        let html = '<div class="simple-chart">';
+        const path = totals.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+        const grid = [0, 0.5, 1].map(f => {
+            const gy = y(max * f).toFixed(1);
+            return `<line class="growth-grid" x1="${L}" x2="${W - R}" y1="${gy}" y2="${gy}"/>`
+                + `<text class="growth-axis" x="${W - R + 8}" y="${(+gy + 4).toFixed(1)}">${Math.round(max * f)}</text>`;
+        }).join('');
+        const last = points.length - 1;
+        const current = points[last];
 
-        recentPoints.forEach(point => {
-            // Normalize bar width relative to max, then convert to pixels (200px scale)
-            const barWidthPx = (point.count / maxCount) * 200;
-            const displayCount = point.count || 0;
-            const displayCumulative = point.cumulative || 0;
-            // Use label if available, otherwise fall back to date for backward compatibility
-            const displayLabel = point.label || point.date;
-
-            html += `<div class="chart-row">
-                <div class="chart-bar" style="width: ${barWidthPx}px"></div>
-                <span class="chart-value">+${displayCount} <small>(${displayCumulative} total)</small></span>
-                <span class="chart-label">${displayLabel}</span>
-            </div>`;
-        });
-
-        html += '</div>';
-        container.innerHTML = html;
+        container.innerHTML = `
+            <div class="growth-summary">
+                <span class="growth-figure">${totals[last]}</span>
+                <span class="growth-delta">+${Number(current.count) || 0} · ${label(current)}</span>
+            </div>
+            <svg class="growth-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${label(points[0])} – ${label(current)}">
+                ${grid}
+                <path class="growth-line" d="${path}"/>
+                <circle class="growth-dot" cx="${x(last).toFixed(1)}" cy="${y(totals[last]).toFixed(1)}" r="4"/>
+                ${showFirstLabel ? `<text class="growth-axis" x="${L}" y="${H - 6}">${label(points[0])}</text>` : ''}
+                <text class="growth-axis" x="${W - R}" y="${H - 6}" text-anchor="end">${label(current)}</text>
+            </svg>`;
     }
 
     /**
@@ -5358,7 +6905,7 @@ class MemoryDashboard {
             this.renderTagUsageChart(container, data);
         } catch (error) {
             console.error('Failed to load tag usage:', error);
-            container.innerHTML = '<p class="error">Failed to load tag usage chart</p>';
+            container.innerHTML = `<p class="error" data-i18n="analytics.tagUsageLoadFailed">${this.t('analytics.tagUsageLoadFailed', 'Failed to load tag usage chart')}</p>`;
         }
     }
 
@@ -5367,7 +6914,7 @@ class MemoryDashboard {
      */
     renderTagUsageChart(container, data) {
         if (!data.tags || data.tags.length === 0) {
-            container.innerHTML = '<p>No tags found</p>';
+            container.innerHTML = `<p data-i18n="analytics.noTagUsage">${this.t('analytics.noTagUsage', 'No tags found')}</p>`;
             return;
         }
 
@@ -5379,7 +6926,7 @@ class MemoryDashboard {
 
         // Render significant tags
         significantTags.forEach(tag => {
-            const barWidthPx = (tag.percentage / 100) * 200; // Convert percentage to pixels (200px scale)
+            const barWidthPx = (Math.min(tag.percentage, 100) / 100) * 200; // percentage to px, clamped to the 200px scale
             html += `<div class="chart-row">
                 <div class="chart-bar" style="width: ${barWidthPx}px"></div>
                 <span class="chart-value">${tag.count} (${tag.percentage}%)</span>
@@ -5387,15 +6934,21 @@ class MemoryDashboard {
             </div>`;
         });
 
-        // Add "diverse" category if there are minor tags
+        // Add an aggregate row for the minor tags.
+        //
+        // These counts are tag assignments, not memories: one memory can carry
+        // several tags, so summing the per-tag percentages goes past 100% as soon
+        // as anything is multiply tagged, and the bar (percentage / 100 * 200) runs
+        // past the 200px scale. Report how many tags were folded in and leave the
+        // percentage out; there is no honest percentage for a set of overlapping tags.
         if (minorTags.length > 0) {
-            const diverseCount = minorTags.reduce((sum, t) => sum + t.count, 0);
-            const diversePercentage = minorTags.reduce((sum, t) => sum + t.percentage, 0);
-            const barWidthPx = (diversePercentage / 100) * 200;
+            const assignmentCount = minorTags.reduce((sum, t) => sum + t.count, 0);
+            const minorTagsTip = this.t('analytics.minorTagsTip',
+                '{assignments} tag assignments across {count} tags with 10 or fewer memories each',
+                { assignments: assignmentCount, count: minorTags.length });
             html += `<div class="chart-row">
-                <div class="chart-bar" style="width: ${barWidthPx}px"></div>
-                <span class="chart-value">${diverseCount} (${diversePercentage.toFixed(1)}%)</span>
-                <span class="chart-label" title="${minorTags.length} tags with ≤10 memories each">diverse (${minorTags.length} tags)</span>
+                <span class="chart-value">${this.escapeHtml(this.t('analytics.minorTagsCount', '{count} tags', { count: minorTags.length }))}</span>
+                <span class="chart-label" title="${this.escapeHtml(minorTagsTip)}" data-i18n="analytics.minorTagsLabel">${this.escapeHtml(this.t('analytics.minorTagsLabel', 'more tags (≤10 memories each)'))}</span>
             </div>`;
         }
 
@@ -5415,7 +6968,7 @@ class MemoryDashboard {
             this.renderMemoryTypesChart(container, data);
         } catch (error) {
             console.error('Failed to load memory types:', error);
-            container.innerHTML = '<p class="error">Failed to load memory types chart</p>';
+            container.innerHTML = `<p class="error" data-i18n="analytics.memoryTypesLoadFailed">${this.t('analytics.memoryTypesLoadFailed', 'Failed to load memory types chart')}</p>`;
         }
     }
 
@@ -5424,7 +6977,7 @@ class MemoryDashboard {
      */
     renderMemoryTypesChart(container, data) {
         if (!data.types || data.types.length === 0) {
-            container.innerHTML = '<p>No memory types found</p>';
+            container.innerHTML = `<p data-i18n="analytics.noMemoryTypes">${this.t('analytics.noMemoryTypes', 'No memory types found')}</p>`;
             return;
         }
 
@@ -5453,7 +7006,7 @@ class MemoryDashboard {
             html += `<div class="chart-row">
                 <div class="chart-bar" style="width: ${barWidthPx}px"></div>
                 <span class="chart-value">${diverseCount} (${diversePercentage.toFixed(1)}%)</span>
-                <span class="chart-label" title="${minorTypes.length} types with ≤10 memories each">diverse (${minorTypes.length} types)</span>
+                <span class="chart-label" title="${this.escapeHtml(this.t('analytics.minorTypesTip', '{count} types with ≤10 memories each', { count: minorTypes.length }))}">${this.escapeHtml(this.t('analytics.minorTypesLabel', 'diverse ({count} types)', { count: minorTypes.length }))}</span>
             </div>`;
         }
 
@@ -5474,7 +7027,7 @@ class MemoryDashboard {
         this.renderTopTagsReport(container, data);
     } catch (error) {
     console.error('Failed to load top tags:', error);
-        container.innerHTML = '<p class="error">Failed to load top tags</p>';
+        container.innerHTML = this.staticTextHtml('p', 'error', 'analytics.topTagsLoadFailed', 'Failed to load top tags');
         }
     }
 
@@ -5483,23 +7036,24 @@ class MemoryDashboard {
     */
     renderTopTagsReport(container, data) {
     if (!data.tags || data.tags.length === 0) {
-    container.innerHTML = '<p>No tags found</p>';
+    container.innerHTML = this.staticTextHtml('p', '', 'analytics.topTagsEmpty', 'No tags found');
     return;
     }
 
     let html = '<div class="enhanced-tags-report">';
-    html += `<div class="report-period">Period: ${data.period}</div>`;
+    const periodLabel = this.t(`analytics.period.${data.period}`, data.period);
+    html += `<div class="report-period">${this.escapeHtml(this.t('analytics.reportPeriod', 'Period: {period}', { period: periodLabel }))}</div>`;
     html += '<ul class="tags-list">';
     data.tags.slice(0, 10).forEach(tag => {
-        const trendIcon = tag.trending ? '📈' : '';
+        const trendIcon = tag.trending ? ` <span class="tag-trending">${this.escapeHtml(this.t('analytics.trending', 'trending'))}</span>` : '';
             const growthText = tag.growth_rate !== null ? ` (${tag.growth_rate > 0 ? '+' : ''}${tag.growth_rate}%)` : '';
         html += `<li>
                 <div class="tag-header">
                     <strong>${this.escapeHtml(tag.tag)}</strong>${trendIcon}
-                    <span class="tag-count">${tag.count} memories (${tag.percentage}%)${growthText}</span>
+                    <span class="tag-count">${this.escapeHtml(this.t('analytics.memoriesPercent', '{count} memories ({percent}%)', { count: tag.count, percent: tag.percentage }))}${growthText}</span>
                 </div>`;
             if (tag.co_occurring_tags && tag.co_occurring_tags.length > 0) {
-                html += '<div class="tag-cooccurrence">Often with: ';
+                html += `<div class="tag-cooccurrence">${this.escapeHtml(this.t('analytics.oftenWith', 'Often with:'))} `;
                 html += tag.co_occurring_tags.slice(0, 3).map(co => `${this.escapeHtml(co.tag)} (${co.strength.toFixed(2)})`).join(', ');
                 html += '</div>';
             }
@@ -5523,8 +7077,29 @@ class MemoryDashboard {
     this.renderRecentActivityReport(container, data);
     } catch (error) {
     console.error('Failed to load recent activity:', error);
-    container.innerHTML = '<p class="error">Failed to load recent activity</p>';
+    container.innerHTML = this.staticTextHtml('p', 'error', 'analytics.recentActivityLoadFailed', 'Failed to load recent activity');
     }
+    }
+
+    /**
+    * Render an activity period in the dashboard language. The API sends English
+    * labels plus the hour, weekday or ISO week; older servers send labels only.
+    */
+    formatActivityPeriod(item) {
+        const lang = this.currentLang || undefined;
+        if (item.hour != null) {
+            return new Intl.DateTimeFormat(lang, { hour: 'numeric', timeZone: 'UTC' })
+                .format(Date.UTC(2024, 0, 1, item.hour));
+        }
+        if (item.weekday != null) {
+            // 2024-01-01 is a Monday, matching the API's 0 = Monday.
+            return new Intl.DateTimeFormat(lang, { weekday: 'long', timeZone: 'UTC' })
+                .format(Date.UTC(2024, 0, 1 + item.weekday));
+        }
+        if (item.iso_week != null) {
+            return this.t('analytics.weekLabel', 'Week {week} ({year})', { week: item.iso_week, year: item.iso_year });
+        }
+        return item.label;
     }
 
     /**
@@ -5535,15 +7110,15 @@ class MemoryDashboard {
 
     // Summary stats
     html += '<div class="activity-summary">';
-        html += `<div class="activity-stat"><strong>Active Days:</strong> ${data.active_days}/${data.total_days}</div>`;
-    html += `<div class="activity-stat"><strong>Current Streak:</strong> ${data.current_streak} days</div>`;
-    html += `<div class="activity-stat"><strong>Longest Streak:</strong> ${data.longest_streak} days</div>`;
+        html += `<div class="activity-stat">${this.staticTextHtml('strong', '', 'analytics.activeDays', 'Active Days:')} ${data.active_days}/${data.total_days}</div>`;
+    html += `<div class="activity-stat">${this.staticTextHtml('strong', '', 'analytics.currentStreak', 'Current Streak:')} ${this.escapeHtml(this.t('analytics.streakDays', '{count} days', { count: data.current_streak }))}</div>`;
+    html += `<div class="activity-stat">${this.staticTextHtml('strong', '', 'analytics.longestStreak', 'Longest Streak:')} ${this.escapeHtml(this.t('analytics.streakDays', '{count} days', { count: data.longest_streak }))}</div>`;
     html += '</div>';
 
     if (data.peak_times && data.peak_times.length > 0) {
     html += '<div class="peak-times">';
-        html += '<strong>Peak Times:</strong> ';
-        html += data.peak_times.join(', ');
+        html += `${this.staticTextHtml('strong', '', 'analytics.peakTimes', 'Peak Times:')} `;
+        html += (data.peak_periods?.length ? data.peak_periods.map(p => this.formatActivityPeriod(p)) : data.peak_times).join(', ');
             html += '</div>';
     }
 
@@ -5562,8 +7137,8 @@ class MemoryDashboard {
                 const barWidth = totalCount > 0 ? (item.count / maxCount * 100) : 0;
 
                 html += `<div class="activity-bar-row">
-                    <span class="activity-label">${item.label}</span>
-                    <div class="activity-bar" style="width: ${barWidth}%" title="${item.count} memories (${percentage.toFixed(1)}%)"></div>
+                    <span class="activity-label">${this.formatActivityPeriod(item)}</span>
+                    <div class="activity-bar" style="width: ${barWidth}%" title="${this.escapeHtml(this.t('analytics.memoriesPercent', '{count} memories ({percent}%)', { count: item.count, percent: percentage.toFixed(1) }))}"></div>
                     <span class="activity-count">${item.count} (${percentage.toFixed(1)}%)</span>
                 </div>`;
             });
@@ -5589,7 +7164,7 @@ class MemoryDashboard {
             this.renderActivityHeatmapChart(container, data);
         } catch (error) {
             console.error('Failed to load activity heatmap:', error);
-            container.innerHTML = '<p class="error">Failed to load activity heatmap</p>';
+            container.innerHTML = this.staticTextHtml('p', 'error', 'analytics.heatmapLoadFailed', 'Failed to load activity heatmap');
         }
     }
 
@@ -5598,15 +7173,15 @@ class MemoryDashboard {
      */
     renderActivityHeatmapChart(container, data) {
         if (!data.data || data.data.length === 0) {
-            container.innerHTML = '<p>No activity data available</p>';
+            container.innerHTML = this.staticTextHtml('p', '', 'analytics.heatmapEmpty', 'No activity data available');
             return;
         }
 
         // Create calendar grid
         let html = '<div class="activity-heatmap">';
         html += '<div class="heatmap-stats">';
-        html += `<span>${data.total_days} active days</span>`;
-        html += `<span>Max: ${data.max_count} memories/day</span>`;
+        html += `<span>${this.escapeHtml(this.t('analytics.heatmapActiveDays', '{count} active days', { count: data.total_days }))}</span>`;
+        html += `<span>${this.escapeHtml(this.t('analytics.heatmapMaxPerDay', 'Max: {count} memories/day', { count: data.max_count }))}</span>`;
         html += '</div>';
 
         // Group by months
@@ -5623,7 +7198,7 @@ class MemoryDashboard {
         // Render each month
         Object.keys(months).sort().reverse().forEach(monthKey => {
             const [year, month] = monthKey.split('-');
-            const monthName = new Date(year, month - 1).toLocaleString('default', { month: 'short' });
+            const monthName = new Date(year, month - 1).toLocaleString(this.currentLang || undefined, { month: 'short' });
 
             html += `<div class="heatmap-month">`;
             html += `<div class="month-label">${monthName} ${year}</div>`;
@@ -5643,7 +7218,7 @@ class MemoryDashboard {
             // Add cells for each day
             monthData.forEach(day => {
                 const level = day.level;
-                const tooltip = `${day.date}: ${day.count} memories`;
+                const tooltip = this.escapeHtml(this.t('analytics.heatmapDayTip', '{date}: {count} memories', { date: day.date, count: day.count }));
                 html += `<div class="heatmap-cell level-${level}" title="${tooltip}"></div>`;
             });
 
@@ -5652,11 +7227,11 @@ class MemoryDashboard {
 
         // Legend
         html += '<div class="heatmap-legend">';
-        html += '<span>Less</span>';
+        html += this.staticTextHtml('span', '', 'analytics.heatmapLess', 'Less');
         for (let i = 0; i <= 4; i++) {
             html += `<div class="legend-cell level-${i}"></div>`;
         }
-        html += '<span>More</span>';
+        html += this.staticTextHtml('span', '', 'analytics.heatmapMore', 'More');
         html += '</div>';
 
         html += '</div>';
@@ -5696,7 +7271,7 @@ class MemoryDashboard {
             this.renderStorageReport(container, data);
         } catch (error) {
             console.error('Failed to load storage report:', error);
-            container.innerHTML = '<p class="error">Failed to load storage report</p>';
+            container.innerHTML = `<p class="error" data-i18n="analytics.storageLoadFailed">${this.t('analytics.storageLoadFailed', 'Failed to load storage report')}</p>`;
         }
     }
 
@@ -5708,24 +7283,27 @@ class MemoryDashboard {
 
         // Summary stats
         html += '<div class="storage-summary">';
-        html += `<div class="storage-stat"><strong>Total Size:</strong> ${data.total_size_mb} MB</div>`;
-        html += `<div class="storage-stat"><strong>Average Memory:</strong> ${data.average_memory_size} chars</div>`;
-        html += `<div class="storage-stat"><strong>Efficiency:</strong> ${data.storage_efficiency}%</div>`;
+        html += `<div class="storage-stat"><strong data-i18n="analytics.storageTotalSize">${this.t('analytics.storageTotalSize', 'Total Size:')}</strong> ${this.t('analytics.storageSizeMb', '{size} MB', { size: data.total_size_mb })}</div>`;
+        html += `<div class="storage-stat"><strong data-i18n="analytics.storageAverageMemory">${this.t('analytics.storageAverageMemory', 'Average Memory:')}</strong> ${this.t('analytics.storageAverageChars', '{count} chars', { count: data.average_memory_size })}</div>`;
+        html += `<div class="storage-stat"><strong data-i18n="analytics.storageEfficiency">${this.t('analytics.storageEfficiency', 'Efficiency:')}</strong> ${data.storage_efficiency}%</div>`;
         html += '</div>';
 
         // Largest memories
         if (data.largest_memories && data.largest_memories.length > 0) {
-            html += '<h4>Largest Memories</h4>';
+            html += `<h4 data-i18n="analytics.largestMemories">${this.t('analytics.largestMemories', 'Largest Memories')}</h4>`;
             html += '<ul class="largest-memories">';
             data.largest_memories.slice(0, 5).forEach(memory => {
                 // Backend provides created_at as ISO string, not timestamp
-                const date = memory.created_at ? new Date(memory.created_at).toLocaleDateString() : 'Unknown';
+                const date = memory.created_at ? new Date(memory.created_at).toLocaleDateString() : this.t('analytics.storageUnknownDate', 'Unknown');
                 // Backend provides size_kb and preview (not size and content_preview)
-                const sizeDisplay = memory.size_kb ? `${memory.size_kb} KB` : `${memory.size_bytes || 0} bytes`;
+                const sizeDisplay = memory.size_kb
+                    ? this.t('analytics.storageSizeKb', '{size} KB', { size: memory.size_kb })
+                    : this.t('analytics.storageSizeBytes', '{size} bytes', { size: memory.size_bytes || 0 });
+                const tagList = memory.tags.join(', ') || this.t('analytics.storageNoTags', 'none');
                 html += `<li>
                     <div class="memory-size">${sizeDisplay}</div>
                     <div class="memory-preview">${this.escapeHtml(memory.preview || '')}</div>
-                    <div class="memory-meta">${date} • Tags: ${memory.tags.join(', ') || 'none'}</div>
+                    <div class="memory-meta">${date} • ${this.escapeHtml(this.t('analytics.storageTags', 'Tags: {tags}', { tags: tagList }))}</div>
                 </li>`;
             });
             html += '</ul>';
@@ -5756,7 +7334,7 @@ class MemoryDashboard {
             this.renderRelationshipTypesChart(container, data);
         } catch (error) {
             console.error('Failed to load relationship types:', error);
-            container.innerHTML = '<p class="error">Failed to load relationship types chart</p>';
+            container.innerHTML = `<p class="error" data-i18n="analytics.relationshipTypesLoadFailed">${this.t('analytics.relationshipTypesLoadFailed', 'Failed to load relationship types chart')}</p>`;
         }
     }
 
@@ -5765,7 +7343,7 @@ class MemoryDashboard {
      */
     renderRelationshipTypesChart(container, data) {
         if (!data || Object.keys(data).length === 0) {
-            container.innerHTML = '<p>No relationships found</p>';
+            container.innerHTML = `<p data-i18n="analytics.noRelationshipTypes">${this.t('analytics.noRelationshipTypes', 'No relationships found')}</p>`;
             return;
         }
 
@@ -5832,7 +7410,7 @@ class MemoryDashboard {
 
             if (!data || !data.nodes || data.nodes.length === 0) {
                 this._clearGraphData();
-                container.innerHTML = '<p>No connected memories found. Try lowering the minimum connections filter.</p>';
+                container.innerHTML = `<p data-i18n="analytics.noConnectedMemories">${this.t('analytics.noConnectedMemories', 'No connected memories found. Try lowering the minimum connections filter.')}</p>`;
                 return;
             }
 
@@ -5853,7 +7431,7 @@ class MemoryDashboard {
             console.error('Failed to load graph visualization:', error);
             if (requestId !== this._graphLoadId) return;
             this._clearGraphData();
-            container.innerHTML = '<p class="error">Failed to load graph visualization</p>';
+            container.innerHTML = `<p class="error" data-i18n="analytics.graphLoadFailed">${this.t('analytics.graphLoadFailed', 'Failed to load graph visualization')}</p>`;
         }
     }
 
@@ -5862,7 +7440,7 @@ class MemoryDashboard {
      */
     renderGraphVisualization(container, data) {
         if (!data.nodes || data.nodes.length === 0) {
-            container.innerHTML = '<p>No connected memories found. Try lowering the minimum connections filter.</p>';
+            container.innerHTML = `<p data-i18n="analytics.noConnectedMemories">${this.t('analytics.noConnectedMemories', 'No connected memories found. Try lowering the minimum connections filter.')}</p>`;
             return;
         }
 
@@ -5918,7 +7496,12 @@ class MemoryDashboard {
             .append('svg')
             .attr('width', width)
             .attr('height', height)
-            .attr('viewBox', [0, 0, width, height]);
+            .attr('viewBox', [0, 0, width, height])
+            .on('click', (event) => {
+                if (event.target === svg.node()) {
+                    this.clearGraphFocus(isFullscreen);
+                }
+            });
 
         // Add zoom behavior
         const g = svg.append('g');
@@ -5971,7 +7554,24 @@ class MemoryDashboard {
             .attr('r', d => Math.min(20, 8 + Math.sqrt(d.connections) * 2))
             .attr('fill', d => nodeColors[d.type] || nodeColors['untyped'])
             .style('cursor', 'pointer')
-            .on('click', (event, d) => this.handleGraphNodeClick(event, d))
+            .on('click', (event, d) => {
+                if (event.defaultPrevented) return;
+                event.stopPropagation();
+                if (this._graph2dClickTimer) clearTimeout(this._graph2dClickTimer);
+                this._graph2dClickTimer = setTimeout(() => {
+                    this._graph2dClickTimer = null;
+                    this.setGraphFocus(d, isFullscreen);
+                }, 250);
+            })
+            .on('dblclick', (event, d) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (this._graph2dClickTimer) {
+                    clearTimeout(this._graph2dClickTimer);
+                    this._graph2dClickTimer = null;
+                }
+                this.handleGraphNodeClick(event, d);
+            })
             .call(this.dragBehavior(simulation));
 
         // Adjust text size for large graphs
@@ -6004,7 +7604,7 @@ class MemoryDashboard {
                 .duration(200)
                 .style('opacity', 1);
 
-            tooltip.html(this.formatGraphTooltip(d))
+            tooltip.html(this.formatGraphTooltip(d, this.t('analytics.graphFocusHint', 'Click node to focus; double-click for details')))
                 .style('left', (event.pageX + 10) + 'px')
                 .style('top', (event.pageY - 28) + 'px');
         })
@@ -6152,7 +7752,7 @@ class MemoryDashboard {
             .on('mouseover', (event, item) => {
                 tooltip.transition().duration(200).style('opacity', 1);
                 tooltip
-                    .html(this.formatGraphTooltip(item, 'Click to center; double-click for details'))
+                    .html(this.formatGraphTooltip(item, this.t('analytics.graphRingHint', 'Click to center; double-click for details')))
                     .style('left', (event.pageX + 10) + 'px')
                     .style('top', (event.pageY - 28) + 'px');
             })
@@ -6477,7 +8077,7 @@ class MemoryDashboard {
             .backgroundColor('#01010a')
             .showNavInfo(false)
             .graphData({ nodes, links })
-            .nodeLabel(d => this.formatGraphTooltip(d))
+            .nodeLabel(d => this.formatGraphTooltip(d, this.t('analytics.graphFocusHint', 'Click node to focus; double-click for details')))
             // Soft glowing sprites (not hard spheres) for smooth Orrery-style
             // halos; bloom amplifies the additive falloff.
             .nodeThreeObjectExtend(false)
@@ -6501,22 +8101,52 @@ class MemoryDashboard {
                 return sprite;
             })
             .linkColor(d => edgeColors[d.relationship_type] || edgeColors['related'])
-            .linkOpacity(0.32)
+            .linkOpacity(d => {
+                if (this._graphFocusedNode) {
+                    const s = linkEndId(d.source);
+                    const t = linkEndId(d.target);
+                    const fId = this._graphFocusedNode.id;
+                    if (s === fId || t === fId) return 0.55;
+                    if (this._graphFocusNeighbors.has(s) && this._graphFocusNeighbors.has(t)) return 0.16;
+                    return 0.025;
+                }
+                return 0.32;
+            })
             .linkCurvature(0.25)
             .linkWidth(d => {
-                if (!highlightNode) return 0.4;
-                const hit = linkEndId(d.source) === highlightNode || linkEndId(d.target) === highlightNode;
+                if (this._graphFocusedNode) {
+                    const s = linkEndId(d.source);
+                    const t = linkEndId(d.target);
+                    const fId = this._graphFocusedNode.id;
+                    if (s === fId || t === fId) return 1.8;
+                    if (this._graphFocusNeighbors.has(s) && this._graphFocusNeighbors.has(t)) return 0.8;
+                    return 0.15;
+                }
+                const hNode = Graph.__highlightNode !== undefined ? Graph.__highlightNode : highlightNode;
+                if (!hNode) return 0.4;
+                const hit = linkEndId(d.source) === hNode || linkEndId(d.target) === hNode;
                 return hit ? 1.5 : 0.15;
             })
             .linkDirectionalParticles(d => {
-                if (!highlightNode) return 0;
-                const hit = linkEndId(d.source) === highlightNode || linkEndId(d.target) === highlightNode;
+                if (this._graphFocusedNode) {
+                    const s = linkEndId(d.source);
+                    const t = linkEndId(d.target);
+                    const fId = this._graphFocusedNode.id;
+                    return (s === fId || t === fId) ? 3 : 0;
+                }
+                const hNode = Graph.__highlightNode !== undefined ? Graph.__highlightNode : highlightNode;
+                if (!hNode) return 0;
+                const hit = linkEndId(d.source) === hNode || linkEndId(d.target) === hNode;
                 return hit ? 3 : 0;
             })
             .linkDirectionalParticleSpeed(0.01)
             .onNodeHover(node => {
-                highlightNode = node ? node.id : null;
                 container.style.cursor = node ? 'pointer' : '';
+                highlightNode = node ? node.id : null;
+                Graph.__highlightNode = highlightNode;
+                if (this._graphFocusedNode) {
+                    return; // Retain focus opacities while focus mode is active
+                }
                 // Dim non-neighbor sprites; relight neighbors
                 nodes.forEach(n => {
                     if (!n.__mat) return;
@@ -6527,7 +8157,27 @@ class MemoryDashboard {
                 Graph.linkWidth(Graph.linkWidth())
                     .linkDirectionalParticles(Graph.linkDirectionalParticles());
             })
-            .onNodeClick(node => this.handleGraph3DNodeClick(node));
+            .onNodeClick(node => {
+                const now = Date.now();
+                if (node.__lastClick && (now - node.__lastClick) < 300) {
+                    if (this._graphClickTimer) {
+                        clearTimeout(this._graphClickTimer);
+                        this._graphClickTimer = null;
+                    }
+                    node.__lastClick = 0;
+                    this.handleGraph3DNodeClick(node);
+                    return;
+                }
+                node.__lastClick = now;
+                if (this._graphClickTimer) clearTimeout(this._graphClickTimer);
+                this._graphClickTimer = setTimeout(() => {
+                    this._graphClickTimer = null;
+                    this.setGraphFocus(node, isFullscreen);
+                }, 250);
+            })
+            .onBackgroundClick(() => {
+                this.clearGraphFocus(isFullscreen);
+            });
 
         this['graph3d' + slot] = Graph;
 
@@ -6673,6 +8323,8 @@ class MemoryDashboard {
      * redraw the previous graph over the empty-result or error message.
      */
     _clearGraphData() {
+        this.clearGraphFocus(false);
+        this.clearGraphFocus(true);
         this._disposeConcentricRingView(false);
         if (this._graphFullscreenOpen) {
             this.exitGraphFullscreen();
@@ -6692,6 +8344,8 @@ class MemoryDashboard {
      */
     applyGraphTypeFilter() {
         if (!this.currentGraphData) return;
+        this.clearGraphFocus(false);
+        this.clearGraphFocus(true);
         if (this.use3DGraph) {
             const f = this._filterGraphData(this.currentGraphData);
             const graphData = {
@@ -6833,10 +8487,11 @@ class MemoryDashboard {
     }
 
     _updateRotateButton() {
-        const text = this.graphRotationPaused ? 'Play' : 'Pause';
+        const [key, fallback] = this.graphRotationPaused
+            ? ['analytics.rotatePlay', 'Play']
+            : ['analytics.rotatePause', 'Pause'];
         ['graphRotateLabel', 'graphFullscreenRotateLabel'].forEach(id => {
-            const el = document.getElementById(id);
-            if (el) el.textContent = text;
+            this.setTranslatedText(document.getElementById(id), key, fallback);
         });
         const enabled = Boolean(this.use3DGraph) && this.graphLayout !== 'rings';
         ['graphRotateBtn', 'graphFullscreenRotateBtn'].forEach(id => {
@@ -6937,6 +8592,7 @@ class MemoryDashboard {
      * stopping its render loop and our auto-rotation rAF.
      */
     _disposeGraph3D(isFullscreen) {
+        this.clearGraphFocus(isFullscreen);
         const slot = isFullscreen ? '_fs' : '_main';
         if (this['graph3dRotate' + slot]) {
             this['graph3dRotate' + slot].alive = false;
@@ -6952,17 +8608,334 @@ class MemoryDashboard {
     }
 
     /**
+     * Focus mode on node click: highlight the node and its immediate neighbors,
+     * dim background elements, retarget edge tiers, and display a floating HUD.
+     *
+     * Adapted from second-brain-os (MIT License) by undefined-ui:
+     * focusSet neighborhood filtering, multi-tier edge opacity retargeting,
+     * and floating inspector HUD.
+     */
+    setGraphFocus(node, isFullscreen) {
+        if (!node) return;
+        this._graphFocusedNode = node;
+        const slot = isFullscreen ? '_fs' : '_main';
+        const graph3d = this['graph3d' + slot];
+        const linkEndId = (end) => (end && end.id !== undefined) ? end.id : end;
+
+        // Build neighbor set and categorized groups
+        const focusSet = new Set([node.id]);
+        const neighborGroups = {};
+        const nodeColors = this.graphTypeColors || { 'untyped': '#9B59B6' };
+
+        // Determine source data (use active 3D data or filtered 2D data)
+        const gData = graph3d ? graph3d.graphData() : null;
+        const filtered2d = this.currentGraphData ? this._filterGraphData(this.currentGraphData) : { nodes: [], edges: [] };
+        const nodes = (gData && gData.nodes) || filtered2d.nodes || [];
+        const links = (gData && gData.links) || filtered2d.edges || [];
+        const nodesById = new Map((nodes || []).map(n => [n.id, n]));
+
+        (links || []).forEach(l => {
+            const sId = linkEndId(l.source);
+            const tId = linkEndId(l.target);
+            const rel = l.relationship_type || 'related';
+
+            if (sId === node.id) {
+                focusSet.add(tId);
+                if (!neighborGroups[rel]) neighborGroups[rel] = [];
+                const targetNode = nodesById.get(tId);
+                if (targetNode) {
+                    neighborGroups[rel].push({ node: targetNode, direction: 'out' });
+                }
+            } else if (tId === node.id) {
+                focusSet.add(sId);
+                if (!neighborGroups[rel]) neighborGroups[rel] = [];
+                const sourceNode = nodesById.get(sId);
+                if (sourceNode) {
+                    neighborGroups[rel].push({ node: sourceNode, direction: 'in' });
+                }
+            }
+        });
+
+        this._graphFocusNeighbors = focusSet;
+
+        // Update 3D materials if 3D graph is active
+        if (graph3d && gData) {
+            (gData.nodes || []).forEach(n => {
+                if (!n.__mat) return;
+                const isSelf = n.id === node.id;
+                const inFocus = focusSet.has(n.id);
+                n.__mat.opacity = isSelf ? 1.0 : (inFocus ? 0.85 : 0.12);
+                n.__mat.color.set(inFocus ? n.__baseColor : '#223047');
+            });
+            graph3d.linkOpacity(graph3d.linkOpacity())
+                   .linkWidth(graph3d.linkWidth())
+                   .linkDirectionalParticles(graph3d.linkDirectionalParticles());
+        }
+
+        // Update 2D SVG if 2D graph is active
+        this._apply2DFocusState(node, focusSet, isFullscreen);
+
+        // Render HUD
+        this._renderFocusHUD(node, neighborGroups, nodeColors, isFullscreen);
+    }
+
+    /**
+     * Clear active graph focus mode and remove floating HUD.
+     */
+    clearGraphFocus(_isFullscreen) {
+        this._graphFocusedNode = null;
+        this._graphFocusNeighbors.clear();
+        if (this._graphClickTimer) {
+            clearTimeout(this._graphClickTimer);
+            this._graphClickTimer = null;
+        }
+        if (this._graph2dClickTimer) {
+            clearTimeout(this._graph2dClickTimer);
+            this._graph2dClickTimer = null;
+        }
+
+        // Re-evaluate 3D link and particle accessors across both views with focus cleared
+        ['_main', '_fs'].forEach(slot => {
+            const graph3d = this['graph3d' + slot];
+            if (graph3d && typeof graph3d.graphData === 'function') {
+                graph3d.__highlightNode = null;
+                const gData = graph3d.graphData();
+                (gData.nodes || []).forEach(n => {
+                    if (!n.__mat) return;
+                    n.__mat.opacity = 0.75;
+                    n.__mat.color.set(n.__baseColor);
+                });
+                graph3d.linkOpacity(graph3d.linkOpacity())
+                       .linkWidth(graph3d.linkWidth())
+                       .linkDirectionalParticles(graph3d.linkDirectionalParticles());
+            }
+        });
+
+        this._clear2DFocusState(false);
+        this._clear2DFocusState(true);
+        this._removeFocusHUD(false);
+        this._removeFocusHUD(true);
+    }
+
+    /**
+     * Render floating neighbor HUD in the active graph container.
+     */
+    _renderFocusHUD(node, neighborGroups, nodeColors, isFullscreen) {
+        const container = isFullscreen
+            ? document.getElementById('graphFullscreenContainer')
+            : document.getElementById('graphVisualizationContainer');
+        if (!container) return;
+
+        this._removeFocusHUD(isFullscreen);
+
+        const hud = document.createElement('div');
+        hud.className = 'graph-focus-hud';
+        hud.id = isFullscreen ? 'graphFocusHUDFullscreen' : 'graphFocusHUD';
+        hud.addEventListener('click', (e) => e.stopPropagation());
+
+        const typeColor = nodeColors[node.type || 'untyped'] || '#9B59B6';
+        const titleText = node.title || node.content || node.id;
+        const displayTitle = titleText.length > 70 ? titleText.substring(0, 67) + '...' : titleText;
+
+        let totalNeighbors = 0;
+        Object.values(neighborGroups).forEach(arr => { totalNeighbors += arr.length; });
+
+        let groupsHtml = '';
+        const edgeColors = {
+            'causes': '#E74C3C',
+            'fixes': '#27AE60',
+            'contradicts': '#E67E22',
+            'supports': '#3498DB',
+            'follows': '#9B59B6',
+            'related': '#95A5A6'
+        };
+
+        if (totalNeighbors === 0) {
+            groupsHtml = `<div class="graph-focus-hud-empty">${this.escapeHtml(this.t('analytics.graphNoNeighbors', 'No direct neighbors in current filter'))}</div>`;
+        } else {
+            for (const [rel, items] of Object.entries(neighborGroups)) {
+                const relColor = edgeColors[rel] || edgeColors['related'];
+                const relLabel = this.t(`analytics.${rel}`, rel);
+                groupsHtml += `
+                    <div class="graph-focus-hud-group">
+                        <div class="graph-focus-hud-group-title">
+                            <span><span style="color: ${relColor};">●</span> ${this.escapeHtml(relLabel)}</span>
+                            <span>(${items.length})</span>
+                        </div>
+                        ${items.map(item => {
+                            const nColor = nodeColors[item.node.type || 'untyped'] || '#9B59B6';
+                            const arrow = item.direction === 'out' ? '→' : '←';
+                            const label = item.node.title || item.node.content || item.node.id;
+                            const shortLabel = label.length > 35 ? label.substring(0, 32) + '...' : label;
+                            return `
+                                <button type="button" class="graph-focus-hud-item" data-node-id="${this.escapeHtml(item.node.id)}" title="${this.escapeHtml(label)}">
+                                    <span style="color: var(--text-muted); font-size: 0.8rem;">${arrow}</span>
+                                    <span style="color: ${nColor}; font-size: 0.75rem;">●</span>
+                                    <span class="graph-focus-hud-item-label">${this.escapeHtml(shortLabel)}</span>
+                                </button>
+                            `;
+                        }).join('')}
+                    </div>
+                `;
+            }
+        }
+
+        const minLabel = this.t('analytics.minimize', 'Minimize');
+        hud.innerHTML = `
+            <div class="graph-focus-hud-header">
+                <div class="graph-focus-hud-header-info">
+                    <h4 class="graph-focus-hud-title">${this.escapeHtml(displayTitle)}</h4>
+                    <span class="graph-focus-hud-type" style="background: ${typeColor}22; color: ${typeColor}; border: 1px solid ${typeColor}44;">
+                        ${this.escapeHtml(node.type || 'untyped')}
+                    </span>
+                </div>
+                <div class="graph-focus-hud-header-btns">
+                    <button type="button" class="graph-focus-hud-toggle" title="${this.escapeHtml(minLabel)}" aria-label="${this.escapeHtml(minLabel)}">─</button>
+                    <button type="button" class="graph-focus-hud-close" title="${this.escapeHtml(this.t('analytics.graphCloseFocus', 'Exit Focus Mode (Esc)'))}" aria-label="Close">&times;</button>
+                </div>
+            </div>
+            <div class="graph-focus-hud-actions">
+                <button type="button" class="graph-focus-hud-btn" id="graphFocusViewDetailsBtn">
+                    ${this.escapeHtml(this.t('analytics.graphViewDetails', 'View Full Details'))}
+                </button>
+            </div>
+            <div class="graph-focus-hud-body">
+                <div style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin-bottom: 0.35rem; font-weight: 600;">
+                    ${this.escapeHtml(this.t('analytics.graphConnectedNeighbors', 'Connected Neighbors ({count})', { count: totalNeighbors }))}
+                </div>
+                ${groupsHtml}
+            </div>
+        `;
+
+        const toggleBtn = hud.querySelector('.graph-focus-hud-toggle');
+        const updateToggleIcon = () => {
+            const isCollapsed = hud.classList.contains('collapsed');
+            if (toggleBtn) {
+                toggleBtn.textContent = isCollapsed ? '▲' : '─';
+                const label = isCollapsed
+                    ? this.t('analytics.expand', 'Expand')
+                    : this.t('analytics.minimize', 'Minimize');
+                toggleBtn.title = label;
+                toggleBtn.setAttribute('aria-label', label);
+            }
+        };
+
+        toggleBtn?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            hud.classList.toggle('collapsed');
+            updateToggleIcon();
+        });
+
+        hud.querySelector('.graph-focus-hud-header')?.addEventListener('click', (e) => {
+            if (hud.classList.contains('collapsed') && !e.target.closest('.graph-focus-hud-close')) {
+                e.stopPropagation();
+                hud.classList.remove('collapsed');
+                updateToggleIcon();
+            }
+        });
+
+        hud.querySelector('.graph-focus-hud-close')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.clearGraphFocus(isFullscreen);
+        });
+
+        hud.querySelector('#graphFocusViewDetailsBtn')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.handleGraph3DNodeClick(node);
+        });
+
+        hud.querySelectorAll('.graph-focus-hud-item').forEach(itemEl => {
+            itemEl.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const targetId = itemEl.getAttribute('data-node-id');
+                const slot = isFullscreen ? '_fs' : '_main';
+                const gData = this['graph3d' + slot]?.graphData();
+                const filtered2d = this.currentGraphData ? this._filterGraphData(this.currentGraphData) : { nodes: [], edges: [] };
+                const nodes = (gData && gData.nodes) || filtered2d.nodes || [];
+                const targetNode = nodes.find(n => n.id === targetId);
+                if (targetNode) {
+                    this.setGraphFocus(targetNode, isFullscreen);
+                }
+            });
+        });
+
+        container.appendChild(hud);
+    }
+
+    _removeFocusHUD(isFullscreen) {
+        const id = isFullscreen ? 'graphFocusHUDFullscreen' : 'graphFocusHUD';
+        const existing = document.getElementById(id);
+        if (existing) existing.remove();
+    }
+
+    _apply2DFocusState(node, focusSet, isFullscreen) {
+        const container = isFullscreen
+            ? document.getElementById('graphFullscreenContainer')
+            : document.getElementById('graphVisualizationContainer');
+        if (!container) return;
+        const svg = d3.select(container).select('svg');
+        if (svg.empty()) return;
+
+        const linkEndId = (end) => (end && end.id !== undefined) ? end.id : end;
+
+        svg.selectAll('.graph-node')
+            .transition().duration(200)
+            .style('opacity', d => (d.id === node.id ? 1.0 : (focusSet.has(d.id) ? 0.85 : 0.12)));
+
+        svg.selectAll('.graph-label')
+            .transition().duration(200)
+            .style('opacity', d => (focusSet.has(d.id) ? 1.0 : 0.12));
+
+        svg.selectAll('.graph-link')
+            .transition().duration(200)
+            .style('stroke-opacity', d => {
+                const s = linkEndId(d.source), t = linkEndId(d.target);
+                if (s === node.id || t === node.id) return 0.55;
+                if (focusSet.has(s) && focusSet.has(t)) return 0.16;
+                return 0.025;
+            })
+            .style('stroke-width', d => {
+                const s = linkEndId(d.source), t = linkEndId(d.target);
+                if (s === node.id || t === node.id) return 2.5;
+                if (focusSet.has(s) && focusSet.has(t)) return 1.2;
+                return 0.4;
+            });
+    }
+
+    _clear2DFocusState(isFullscreen) {
+        const container = isFullscreen
+            ? document.getElementById('graphFullscreenContainer')
+            : document.getElementById('graphVisualizationContainer');
+        if (!container) return;
+        const svg = d3.select(container).select('svg');
+        if (svg.empty()) return;
+
+        svg.selectAll('.graph-node')
+            .transition().duration(200)
+            .style('opacity', 1.0);
+
+        svg.selectAll('.graph-label')
+            .transition().duration(200)
+            .style('opacity', 1.0);
+
+        svg.selectAll('.graph-link')
+            .transition().duration(200)
+            .style('stroke-opacity', 0.6)
+            .style('stroke-width', 1.5);
+    }
+
+    /**
      * Open the memory detail modal for a clicked 3D node.
      */
     async handleGraph3DNodeClick(node) {
         if (!node) return;
         try {
-            this.showToast('Loading memory details...', 'info');
+            this.showToast(this.t('toast.memoryDetailsLoading', 'Loading memory details...'), 'info');
             const memory = await this.apiCall(`/memories/${node.id}`);
             this.showMemoryDetails(memory);
         } catch (error) {
             console.error('Failed to load memory:', error);
-            this.showToast('Failed to load memory details', 'error');
+            this.showToast(this.t('toast.memoryDetailsLoadFailed', 'Failed to load memory details'), 'error');
         }
     }
 
@@ -7033,7 +9006,7 @@ class MemoryDashboard {
     /**
      * Format enhanced tooltip with quality score, timestamps, and metadata
      */
-    formatGraphTooltip(d, interactionHint = 'Click node to view full memory') {
+    formatGraphTooltip(d, interactionHint = this.t('analytics.graphNodeHint', 'Click node to view full memory')) {
         const qualityClass = d.quality_score >= 0.7 ? 'high' : d.quality_score >= 0.4 ? 'medium' : 'low';
         const qualityColor = qualityClass === 'high' ? '#50C878' : qualityClass === 'medium' ? '#F39C12' : '#E24A4A';
 
@@ -7054,34 +9027,28 @@ class MemoryDashboard {
             <div class="graph-tooltip-content">${this.escapeHtml(d.content || '')}</div>
             <div class="graph-tooltip-meta">
                 <div class="tooltip-row">
-                    <span class="tooltip-icon">🔗</span>
                     <span>${d.connections} connection${d.connections !== 1 ? 's' : ''}</span>
                 </div>
                 <div class="tooltip-row">
-                    <span class="tooltip-icon">⭐</span>
                     <span style="color: ${qualityColor}">Quality: ${(d.quality_score * 100).toFixed(0)}%</span>
                 </div>
                 <div class="tooltip-row">
-                    <span class="tooltip-icon">📅</span>
                     <span>Created ${formatRelativeTime(createdDate)}</span>
                 </div>
                 ${updatedDate ? `
                 <div class="tooltip-row">
-                    <span class="tooltip-icon">🔄</span>
                     <span>Updated ${formatRelativeTime(updatedDate)}</span>
                 </div>
                 ` : ''}
                 ${d.tags && d.tags.length > 0 ? `
                 <div class="tooltip-row">
-                    <span class="tooltip-icon">🏷️</span>
-                    <span>${this.escapeHtml(d.tags.join(', '))}</span>
+                    <span>Tags: ${this.escapeHtml(d.tags.join(', '))}</span>
                 </div>
                 ` : ''}
                 <div class="tooltip-row tooltip-id">
-                    <span class="tooltip-icon">🔑</span>
-                    <span title="${d.id}">${d.id.substring(0, 12)}...</span>
+                    <span title="${d.id}">ID ${d.id.substring(0, 12)}...</span>
                 </div>
-                <div class="tooltip-hint">💡 ${this.escapeHtml(interactionHint)}</div>
+                <div class="tooltip-hint">${this.escapeHtml(interactionHint)}</div>
             </div>
         `;
     }
@@ -7098,7 +9065,7 @@ class MemoryDashboard {
 
         try {
             // Show loading indicator
-            this.showToast('Loading memory details...', 'info');
+            this.showToast(this.t('toast.memoryDetailsLoading', 'Loading memory details...'), 'info');
 
             // Fetch full memory details
             const memory = await this.apiCall(`/memories/${nodeData.id}`);
@@ -7108,7 +9075,7 @@ class MemoryDashboard {
 
         } catch (error) {
             console.error('Failed to load memory:', error);
-            this.showToast('Failed to load memory details', 'error');
+            this.showToast(this.t('toast.memoryDetailsLoadFailed', 'Failed to load memory details'), 'error');
         }
     }
 
@@ -7197,7 +9164,14 @@ class MemoryDashboard {
 
         // Escape key (for the non-OS-fullscreen fallback path)
         this.fullscreenEscapeHandler = (e) => {
-            if (e.key === 'Escape') this.exitGraphFullscreen();
+            if (e.key === 'Escape') {
+                if (this._graphFocusedNode) {
+                    this.clearGraphFocus(true);
+                    e.stopImmediatePropagation();
+                    return;
+                }
+                this.exitGraphFullscreen();
+            }
             if (e.key === 'l') {
                 e.preventDefault();
                 this.toggleGraphLegend();
@@ -7286,7 +9260,7 @@ class MemoryDashboard {
 
         } catch (error) {
             console.error('Failed to load quality analytics:', error);
-            this.showToast('Failed to load quality analytics', 'error');
+            this.showToast(this.t('quality.analytics.loadFailed', 'Failed to load quality analytics'), 'error');
         }
     }
 
@@ -7310,9 +9284,13 @@ class MemoryDashboard {
         this.qualityDistributionChart = new Chart(ctx, {
             type: 'bar',
             data: {
-                labels: ['Low (<0.5)', 'Medium (0.5-0.7)', 'High (≥0.7)'],
+                labels: [
+                    this.t('quality.chart.distribution.low', 'Low (<0.5)'),
+                    this.t('quality.chart.distribution.medium', 'Medium (0.5-0.7)'),
+                    this.t('quality.chart.distribution.high', 'High (≥0.7)')
+                ],
                 datasets: [{
-                    label: 'Number of Memories',
+                    label: this.t('quality.chart.distribution.memoriesLabel', 'Number of Memories'),
                     data: [
                         data.low_quality_count,
                         data.medium_quality_count,
@@ -7339,7 +9317,7 @@ class MemoryDashboard {
                         beginAtZero: true,
                         title: {
                             display: true,
-                            text: 'Count',
+                            text: this.t('quality.chart.distribution.countLabel', 'Count'),
                             color: textColor
                         },
                         ticks: {
@@ -7385,14 +9363,14 @@ class MemoryDashboard {
         // Friendly provider names
         const friendlyLabels = labels.map(label => {
             switch(label) {
-                case 'ONNXRankerModel': return 'Local SLM';
+                case 'ONNXRankerModel': return this.t('quality.chart.providers.local', 'Local SLM');
                 case 'GroqEvaluator': return 'Groq API';
                 case 'GeminiEvaluator': return 'Gemini API';
-                case 'ImplicitSignalsEvaluator': return 'Implicit Only';
-                case 'local': return 'Local SLM';
+                case 'ImplicitSignalsEvaluator': return this.t('quality.chart.providers.implicit', 'Implicit Only');
+                case 'local': return this.t('quality.chart.providers.local', 'Local SLM');
                 case 'groq': return 'Groq API';
                 case 'gemini': return 'Gemini API';
-                case 'implicit': return 'Implicit Only';
+                case 'implicit': return this.t('quality.chart.providers.implicit', 'Implicit Only');
                 default: return label;
             }
         });
@@ -7461,14 +9439,13 @@ class MemoryDashboard {
         if (!container) return;
 
         if (!memories || memories.length === 0) {
-            container.innerHTML = '<p class="text-muted">No memories available</p>';
+            container.innerHTML = `<p class="text-muted" data-i18n="quality.noMemories">${this.escapeHtml(this.t('quality.noMemories', 'No memories available'))}</p>`;
             return;
         }
 
         const html = memories.map(memory => `
             <div class="memory-preview" data-content-hash="${memory.content_hash}">
                 <div class="quality-badge quality-tier-high">
-                    <span class="quality-star">★</span>
                     <span class="quality-score">${memory.quality_score.toFixed(2)}</span>
                 </div>
                 <div class="memory-content">${this.escapeHtml(memory.content)}</div>
@@ -7487,14 +9464,13 @@ class MemoryDashboard {
         if (!container) return;
 
         if (!memories || memories.length === 0) {
-            container.innerHTML = '<p class="text-muted">No memories available</p>';
+            container.innerHTML = `<p class="text-muted" data-i18n="quality.noMemories">${this.escapeHtml(this.t('quality.noMemories', 'No memories available'))}</p>`;
             return;
         }
 
         const html = memories.map(memory => `
             <div class="memory-preview" data-content-hash="${memory.content_hash}">
                 <div class="quality-badge quality-tier-low">
-                    <span class="quality-star">★</span>
                     <span class="quality-score">${memory.quality_score.toFixed(2)}</span>
                 </div>
                 <div class="memory-content">${this.escapeHtml(memory.content)}</div>
@@ -7520,8 +9496,7 @@ class MemoryDashboard {
         return `
             <div class="quality-badge quality-tier-${tier}"
                  data-quality-score="${score.toFixed(2)}"
-                 title="Quality Score: ${score.toFixed(2)} (${provider})">
-                <span class="quality-star">★</span>
+                 title="${this.escapeHtml(this.t('quality.badgeTitle', 'Quality score {score} ({provider})', { score: score.toFixed(2), provider }))}">
                 <span class="quality-score">${score.toFixed(2)}</span>
             </div>
         `;
@@ -7536,14 +9511,14 @@ class MemoryDashboard {
                     rating: rating,
                     feedback: ''
                 });
-            this.showToast(`Rating saved! Quality score updated to ${result.new_quality_score.toFixed(2)}`, 'success');
+            this.showToast(this.t('toast.ratingSaved', 'Rating saved, quality score is now {score}', { score: result.new_quality_score.toFixed(2) }), 'success');
 
             // Refresh memory display if viewing details
             // This would refresh the modal or current view
 
         } catch (error) {
             console.error('Failed to rate memory:', error);
-            this.showToast('Failed to save rating', 'error');
+            this.showToast(this.t('toast.ratingSaveFailed', 'Failed to save rating'), 'error');
         }
     }
 
@@ -7553,7 +9528,7 @@ class MemoryDashboard {
      * Show confirmation dialog for bulk operations
      */
     async confirmBulkOperation(message) {
-        return confirm(`⚠️ WARNING: ${message}
+        return confirm(`Warning: ${message}
 
 This action cannot be undone. Are you sure?`);
     }
@@ -7580,6 +9555,7 @@ This action cannot be undone. Are you sure?`);
             clearInterval(this._syncMonitorInterval);
             this._syncMonitorInterval = null;
         }
+        this.stopLiveRefresh();
     }
 }
 

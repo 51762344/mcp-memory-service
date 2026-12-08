@@ -7,12 +7,14 @@ Covers:
 - Graceful fallback to implicit_signals on endpoint failure
 """
 
+import asyncio
+
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 import httpx
 
 from mcp_memory_service.quality.config import QualityConfig
-from mcp_memory_service.quality.ai_evaluator import QualityEvaluator
+from mcp_memory_service.quality.ai_evaluator import GROQ_MAX_CONCURRENT_CALLS, QualityEvaluator
 from mcp_memory_service.quality.ai_evaluator import _parse_score_response
 from mcp_memory_service.models.memory import Memory
 
@@ -126,6 +128,7 @@ class TestScoreWithOpenAICompatible:
         ev._onnx_ranker = None
         ev._onnx_models = {}
         ev._groq_bridge = None
+        ev._groq_semaphore = asyncio.Semaphore(GROQ_MAX_CONCURRENT_CALLS)
         ev._initialized = True
         from mcp_memory_service.quality.implicit_signals import ImplicitSignalsEvaluator
         ev._implicit_evaluator = ImplicitSignalsEvaluator()
@@ -434,6 +437,7 @@ class TestOpenAICompatFallback:
         ev._onnx_ranker = None
         ev._onnx_models = {}
         ev._groq_bridge = None
+        ev._groq_semaphore = asyncio.Semaphore(GROQ_MAX_CONCURRENT_CALLS)
         ev._initialized = True
         from mcp_memory_service.quality.implicit_signals import ImplicitSignalsEvaluator
         ev._implicit_evaluator = ImplicitSignalsEvaluator()
@@ -457,6 +461,7 @@ class TestOpenAICompatFallback:
         ev._onnx_ranker = None
         ev._onnx_models = {}
         ev._groq_bridge = None
+        ev._groq_semaphore = asyncio.Semaphore(GROQ_MAX_CONCURRENT_CALLS)
         ev._initialized = True
         from mcp_memory_service.quality.implicit_signals import ImplicitSignalsEvaluator
         ev._implicit_evaluator = ImplicitSignalsEvaluator()
@@ -492,6 +497,19 @@ class TestDeterministicTemperature:
 
         payload = client.post.call_args.kwargs["json"]
         assert payload["temperature"] == 0
+
+    @pytest.mark.asyncio
+    async def test_payload_disables_streaming_explicitly(self):
+        """fm serve streams SSE unless told otherwise; response.json() would fail (#1666)."""
+        helper = TestScoreWithOpenAICompatible()
+        ev = helper._make_evaluator()
+        client = helper._install_mock_post(
+            ev, return_value=_mock_httpx_response("0.8")
+        )
+
+        await ev._score_with_openai_compatible("python", _make_memory())
+
+        assert client.post.call_args.kwargs["json"]["stream"] is False
 
 
 class TestParseScoreResponse:

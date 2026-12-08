@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from ..compat import _sanitize_log_value
 from .extractor import PatternExtractor
 from .harvester import SessionHarvester
 from .models import HARVEST_TYPES, HarvestCandidate, HarvestConfig, harvest_config_from_env
@@ -22,6 +23,7 @@ class AutoCaptureResult:
     candidates: List[HarvestCandidate] = field(default_factory=list)
     stored: int = 0
     evolved: int = 0
+    skipped: int = 0  # Refused re-creates of deleted content (#1560)
     stored_hashes: List[str] = field(default_factory=list)
     parent_hash: Optional[str] = None
     dry_run: bool = True
@@ -33,6 +35,7 @@ class AutoCaptureResult:
             "found": len(self.candidates),
             "stored": self.stored,
             "evolved": self.evolved,
+            "skipped": self.skipped,
             "stored_hashes": self.stored_hashes,
             "by_type": _count_by_type(self.candidates),
             "candidates": [
@@ -73,6 +76,32 @@ class AutoCaptureService:
             if c.confidence >= self.min_confidence and c.memory_type in self.types
         ]
 
+    async def _store_candidate(
+        self,
+        candidate,
+        parent_hash: Optional[str],
+        conversation_id: Optional[str],
+        store: Optional[str],
+    ) -> Dict[str, Any]:
+        """Store one candidate as its own memory, in ``store`` when one is named."""
+        tags = ["auto-capture"] + candidate.tags
+        if parent_hash:
+            tags.append(f"source:{parent_hash[:12]}")
+        # An unnamed store is left to store_memory()'s default.
+        store_kw: Dict[str, Any] = {"store": store} if store is not None else {}
+        return await self.memory_service.store_memory(
+            content=candidate.content,
+            tags=tags,
+            memory_type=candidate.memory_type,
+            metadata={
+                "confidence": candidate.confidence,
+                "source": "auto_capture",
+                "extracted_from": parent_hash,
+            },
+            conversation_id=conversation_id,
+            **store_kw,
+        )
+
     async def capture(
         self,
         text: str,
@@ -83,6 +112,7 @@ class AutoCaptureService:
         dry_run: bool = True,
         link_parent: bool = True,
         harvest_config: Optional[HarvestConfig] = None,
+        store: Optional[str] = None,
     ) -> AutoCaptureResult:
         """Extract candidates and optionally store them with graph links."""
         candidates = self.extract_from_text(text, role=role)
@@ -103,7 +133,9 @@ class AutoCaptureService:
 
         for candidate in candidates:
             try:
-                evolved, child_hash = await self._harvester._try_evolve(candidate, config)
+                evolved, child_hash = await self._harvester._try_evolve(
+                    candidate, config, store=store
+                )
                 if evolved:
                     result.evolved += 1
                     result.stored += 1
@@ -116,23 +148,11 @@ class AutoCaptureService:
                         )
                     continue
 
-                tags = ["auto-capture"] + candidate.tags
-                if parent_hash:
-                    tags.append(f"source:{parent_hash[:12]}")
-
-                resp = await self.memory_service.store_memory(
-                    content=candidate.content,
-                    tags=tags,
-                    memory_type=candidate.memory_type,
-                    metadata={
-                        "confidence": candidate.confidence,
-                        "source": "auto_capture",
-                        "extracted_from": parent_hash,
-                    },
-                    conversation_id=conversation_id,
-                )
+                resp = await self._store_candidate(candidate, parent_hash, conversation_id, store)
 
                 if not (isinstance(resp, dict) and resp.get("success")):
+                    if isinstance(resp, dict) and resp.get("refused_recreate"):
+                        result.skipped += 1  # #1560: deleted on the server, not re-created
                     continue
 
                 child_hash = _hash_from_store_response(resp)
@@ -142,7 +162,7 @@ class AutoCaptureService:
                     if link_parent and parent_hash:
                         await _link_derived_from(parent_hash, child_hash, candidate.confidence, graph=graph)
             except Exception as exc:
-                logger.warning("Auto-capture store failed: %s", exc)
+                logger.warning("Auto-capture store failed: %s", _sanitize_log_value(str(exc)))
 
         return result
 
@@ -216,4 +236,4 @@ async def _link_derived_from(parent_hash: str, child_hash: str, confidence: floa
             metadata={"extraction": "auto_capture"},
         )
     except Exception as exc:
-        logger.debug("Auto-capture graph link skipped: %s", exc)
+        logger.debug("Auto-capture graph link skipped: %s", _sanitize_log_value(str(exc)))

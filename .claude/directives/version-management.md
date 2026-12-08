@@ -32,7 +32,8 @@ feature-branches → main (development)
    rule below.
 6. **Verify the artifacts**, not just the run (see below)
 7. **Release notes**: Publish a release object from the tag
-8. **Sync**: Release branch deleted, main stays current
+8. **Plugin mirror**: `plugin-mirror.yml` syncs it when the release object is published; check that run (see below)
+9. **Sync**: Release branch deleted, main stays current
 
 ### The tag must be pushed with git
 
@@ -71,6 +72,47 @@ checks retry instead of concluding on a single probe.
 
 Exit 0 means every artifact is present and consistent. Exit 1 prints each unmet check
 with what was actually observed — do not create the release object until it is 0.
+
+### Sync the plugin mirror
+
+The Claude plugin directory validates the whole repository a plugin is submitted from.
+This repository cannot pass: its root `.gitattributes` carries Git LFS `filter` rules,
+which stop that validation, and its archive is close to the 50 MiB limit. The plugin is
+therefore submitted from `doobidoo/mcp-memory-service-claude-plugin`, a mirror that holds
+`claude-hooks/` at its root and nothing else. It takes no pull requests; `claude-hooks/`
+here stays the only place the plugin is developed.
+
+Publishing the release object starts `.github/workflows/plugin-mirror.yml`, which runs
+the sync script with `--push`. Nothing has to be run by hand; what has to be done is
+look at the run:
+
+```bash
+gh run list --workflow plugin-mirror.yml --limit 1
+gh workflow run plugin-mirror.yml -f version=X.Y.Z   # catch-up: failed run, or a release without one
+```
+
+The workflow pushes with a deploy key of the mirror (secret `PLUGIN_MIRROR_DEPLOY_KEY`)
+and fails when the secret is missing. The script by hand is the fallback when Actions
+is down, not a second step: a local push racing the workflow leaves one of the two
+rejected as non-fast-forward.
+
+```bash
+bash scripts/release/sync_plugin_repo.sh X.Y.Z          # build and show, pushes nothing
+bash scripts/release/sync_plugin_repo.sh X.Y.Z --push   # one commit, one tag vA.B.C (plugin version)
+```
+
+By hand, run it only after `verify_artifacts.sh` exits 0. The workflow has that order
+built in on both triggers: the release object is created after the verifier, and a
+dispatched run stops when the version has no published release object. A release older
+than the plugin the mirror already has is refused by the script, so a catch-up run
+cannot put an old plugin back on `main`. The plugin pins the service to
+`==X.Y.Z`, so a mirror pushed before the PyPI upload names a version nobody can install.
+The script reads the release tag, not the working tree, refuses a pin that is not the
+release, a `.gitattributes`, a Git LFS pointer and a file over the directory's size
+limit, and runs `claude plugin validate --profile directory --strict` on the result when
+`claude` is installed. It never forces and never moves a tag: content that changed under
+an already tagged plugin version stops it, and the fix is the plugin version bump the
+release should have had. A second run for the same release is a no-op.
 
 ### A release can publish half of itself
 
@@ -130,13 +172,25 @@ Then the version files, always bumped together, in one commit:
    empty `## [Unreleased]` heading above it. The entries move under the version; the
    heading stays, because the next PR adds its entry there.
 4. `uv lock` to update the dependency lock file
+5. `claude-hooks/.mcp.json` — the `mcp-memory-service[sqlite]==X.Y.Z` pin in the uvx
+   arguments. The Claude plugin directory refuses an unpinned launcher, so the plugin
+   names the exact release it starts.
+6. `claude-hooks/.claude-plugin/plugin.json` — bump `version`. Step 5 is a change
+   under `claude-hooks/`, so since the pin exists every service release is also a
+   plugin release.
 
 `README.md` is no longer on this list. It carried a "Latest Release" section and an
 inline v11 changelog that had to be hand-edited on every release; both were removed when
 the README was cut down, and it now links CHANGELOG.md instead. Do not reintroduce a
 version string there.
 
-Of those four, **only `_version.py` and `pyproject.toml` are covered by a CI gate.**
+Of the first four, **only `_version.py` and `pyproject.toml` are covered by a CI gate.**
+The pin has its own (`scripts/ci/check_plugin_mcp_pin.sh`, in the `plugin-version-check`
+job), and the plugin bump is the gate listed below.
+
+Between the merge of the release PR and the PyPI upload, the pin on `main` names a
+version that is not published yet, and a plugin installed in that window cannot start
+its MCP server. Tag and publish right after the merge.
 
 `CLAUDE.md` used to carry a "Current Version" line and was the one that actually got
 forgotten: v11.8.2 shipped without it, nothing failed, and main announced the previous
@@ -149,7 +203,8 @@ Conditional, and each one is enforced by a CI gate:
   PATCH (`version-drift-check`, `scripts/ci/check_versions.sh`)
 - `claude-hooks/.claude-plugin/plugin.json` — required when anything under
   `claude-hooks/` changed since the last commit that moved the manifest version
-  (`plugin-version-check`, `scripts/ci/check_plugin_version.sh`)
+  (`plugin-version-check`, `scripts/ci/check_plugin_version.sh`). With the pin in
+  step 5 that is every release.
 
 Do **not** hand-bump `pyproject-lite.toml`: the publish workflow force-syncs it from
 `_version.py`, and a manual value there is what left the lite distribution stuck on an
@@ -218,7 +273,9 @@ docs-only. A job skipped through `if:` reports success to a required check, so
 `Tests + Coverage` and `Tests with ML Extras (transformers paths)` can be required. The
 milvus matrix cannot: skipped, it reports under its unexpanded name
 (`Tests with the milvus extra (${{ matrix.leg }})`), so `(pinned)` never arrives on a
-docs-only PR. Push keeps `paths-ignore`.
+docs-only PR. The ML-extras tests run as a two-shard matrix for the same reason behind
+a plain job, `ml-extras-result`, which carries the required name and goes green only
+when both shards passed or skipped as docs-only. Push keeps `paths-ignore`.
 
 Strict also has a documented precondition: it takes effect only while at least one
 status check is required. Setting the flag with an empty check list changes nothing.

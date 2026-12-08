@@ -59,7 +59,7 @@ TIME_OF_DAY = {
 # characters, which prevents ReDoS on adversarial inputs.
 PATTERNS = {
     # Use \d{1,4} instead of \d+ to bound digit repetition and avoid polynomial backtracking
-    "relative_days": re.compile(r'(?:(\d{1,4})\s+days?\s+ago)|(?:yesterday)|(?:today)'),
+    "relative_days": re.compile(r'(?:(\d{1,4})\s+days?\s+ago)|(?:day\s+before\s+yesterday)|(?:yesterday)|(?:today)'),
     "relative_weeks": re.compile(r'(\d{1,4})\s+weeks?\s+ago'),
     "relative_months": re.compile(r'(\d{1,4})\s+months?\s+ago'),
     "relative_years": re.compile(r'(\d{1,4})\s+years?\s+ago'),
@@ -68,7 +68,7 @@ PATTERNS = {
     "this_period": re.compile(r'this\s+(day|week|month|year|summer|spring|winter|fall|autumn)'),
     "month_name": re.compile(r'(january|february|march|april|may|june|july|august|september|october|november|december)'),
     # Use \S[^&]*? instead of .+? to prevent backtracking on whitespace-only strings
-    "date_range": re.compile(r'between\s+(\S[^&]{0,50}?)\s+and\s+(\S[^&]{0,50}?)(?=\s|$)'),
+    # "date_range": re.compile(r'between\s+(\S[^&]{0,50}?)\s+and\s+(\S[^&]{0,50}?)(?=\s|$)'),
     "time_of_day": re.compile(r'(morning|afternoon|evening|night|noon|midnight)'),
     "recent": re.compile(r'recent|lately|recently'),
     "specific_date": re.compile(r'(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?'),
@@ -78,6 +78,34 @@ PATTERNS = {
 }
 
 _MAX_TIME_QUERY_LEN = 500  # guard against ReDoS on user-supplied input
+_RANGE_ENDPOINT_PATTERNS = (
+    "relative_days", "relative_weeks", "relative_months", "relative_years",
+    "last_n_periods", "last_period", "this_period", "month_name", "recent",
+    "specific_date", "full_date", "named_period", "half_year", "quarter",
+)
+_RANGE_DAYPART_ENDPOINT = re.compile(
+    rf"(?:{PATTERNS['relative_days'].pattern})\s+(?:in\s+the\s+)?"
+    rf"(?:{PATTERNS['time_of_day'].pattern})|"
+    rf"(?:{PATTERNS['time_of_day'].pattern})\s+(?:day\s+before\s+yesterday|yesterday|today)"
+)
+_RANGE_ENDPOINT = "|".join(
+    f"(?:{PATTERNS[name].pattern})" for name in _RANGE_ENDPOINT_PATTERNS
+)
+_BARE_MONTH = re.compile(PATTERNS["month_name"].pattern)
+_RANGE_MONTH_YEAR = re.compile(rf"{PATTERNS['month_name'].pattern}\s+(\d{{4}})")
+PATTERNS["date_range"] = re.compile(
+    rf"between\s+(\S[^&]{{0,50}}?)\s+and\s+"
+    rf"({_RANGE_DAYPART_ENDPOINT.pattern}|{_RANGE_MONTH_YEAR.pattern}|{_RANGE_ENDPOINT}|now)"
+    rf"(?=[\s.,;:!?]|$)"
+)
+PATTERNS["from_to"] = re.compile(
+    rf"from\s+(\S[^&]{{0,50}}?)\s+to\s+"
+    rf"({_RANGE_DAYPART_ENDPOINT.pattern}|{_RANGE_MONTH_YEAR.pattern}|{_RANGE_ENDPOINT}|now)"
+    # Sentence punctuation may follow a complete endpoint; only "\s|$" made
+    # "march 2024." fall back to "march" and dropped "2024-03-31." entirely.
+    rf"(?=[\s.,;:!?]|$)"
+)
+
 
 def _resolve_yearless_date(
     month: int, day: int, today: date, anchor_year: Optional[int] = None
@@ -130,7 +158,7 @@ def _anchor_yearless_range(
     start_match = _YEARLESS_MD.match(start_expr.strip().lower())
     end_match = _YEARLESS_MD.match(end_expr.strip().lower())
     if start_match is None or end_match is None:
-        if start_ts > end_ts:
+        if start_ts > end_ts and not _RANGE_MONTH_YEAR.fullmatch(start_expr.strip().lower()):
             end_year = datetime.fromtimestamp(end_ts).year
             reanchored_ts, _ = parse_time_expression(start_expr, base_year=end_year)
             if reanchored_ts is not None and reanchored_ts <= end_ts:
@@ -155,6 +183,21 @@ def _anchor_yearless_range(
         datetime.combine(start, time.min).timestamp(),
         datetime.combine(end, time.max).timestamp(),
     )
+
+
+def _parse_range_side(expr: str) -> Tuple[Optional[float], Optional[float]]:
+    """Parse one end of a ``from X to Y`` range.
+
+    ``now`` means today, and a month name with a year ("march 2024") keeps
+    that year instead of resolving to the most recent such month.
+    """
+    expr = expr.strip()
+    if expr == "now":
+        expr = "today"
+    month_year = _RANGE_MONTH_YEAR.fullmatch(expr)
+    if month_year:
+        return get_month_range(month_year.group(1), int(month_year.group(2)))
+    return parse_time_expression(expr)
 
 
 def _calculate_season_date_range(
@@ -221,17 +264,52 @@ def parse_time_expression(
         # First check for date ranges like "between X and Y"
         date_range_match = PATTERNS["date_range"].search(query)
         if date_range_match:
-            start_expr = date_range_match.group(1)
-            end_expr = date_range_match.group(2)
-            start_ts, _ = parse_time_expression(start_expr)
-            _, end_ts = parse_time_expression(end_expr)
-            # Both sides roll back independently; keep the result inside
-            # one annual window (see _anchor_yearless_range).
-            start_ts, end_ts = _anchor_yearless_range(
-                start_expr, end_expr, start_ts, end_ts
-            )
-            return start_ts, end_ts
-        
+            start_expr = date_range_match.group(1).rstrip(".,;:!?")
+            end_expr = date_range_match.group(2).rstrip(".,;:!?")
+            start_ts, _ = _parse_range_side(start_expr)
+            _, end_ts = _parse_range_side(end_expr)
+            if start_ts is not None and end_ts is not None:
+                # Both sides roll back independently; keep the result inside
+                # one annual window (see _anchor_yearless_range).
+                start_ts, end_ts = _anchor_yearless_range(
+                    start_expr, end_expr, start_ts, end_ts
+                )
+                # A cross-year month window ("between november and january")
+                # starts the year before its end, like the yearless M/D case;
+                # left inverted it matches nothing. Only a bare month name moves:
+                # a start with an explicit year keeps the year the user gave.
+                if start_ts > end_ts:
+                    bare_month = _BARE_MONTH.fullmatch(start_expr.strip().lower())
+                    if bare_month:
+                        # Same year as the end first ("between january and march"
+                        # in February, when March is last year's), then the year
+                        # before it ("between november and january").
+                        end_year = datetime.fromtimestamp(end_ts).year
+                        for year in (end_year, end_year - 1):
+                            reanchored_ts, _ = get_month_range(bare_month.group(1), year)
+                            if reanchored_ts <= end_ts:
+                                start_ts = reanchored_ts
+                                break
+                if start_ts <= end_ts:
+                    return start_ts, end_ts
+
+        # Documented recall example. Ends that are not times fall through
+        # ("from Alice to Bob yesterday" is still yesterday).
+        from_to_match = PATTERNS["from_to"].search(query)
+        if from_to_match:
+            start_expr = from_to_match.group(1)
+            end_expr = from_to_match.group(2)
+            start_ts, _ = _parse_range_side(start_expr)
+            _, end_ts = _parse_range_side(end_expr)
+            if start_ts is not None and end_ts is not None:
+                start_ts, end_ts = _anchor_yearless_range(
+                    start_expr, end_expr, start_ts, end_ts
+                )
+                # An inverted window ("from march to january") falls through
+                # to the single-expression parse, as before this pattern.
+                if start_ts <= end_ts:
+                    return start_ts, end_ts
+
         # Check for full ISO dates (YYYY-MM-DD) FIRST
         full_date_match = PATTERNS["full_date"].search(query)
         if full_date_match:
@@ -280,7 +358,10 @@ def parse_time_expression(
         # Relative days: "X days ago", "yesterday", "today"
         days_ago_match = PATTERNS["relative_days"].search(query)
         if days_ago_match:
-            if "yesterday" in query:
+            # "day before yesterday" contains "yesterday"; check it first.
+            if re.search(r"\bday\s+before\s+yesterday\b", query):
+                days = 2
+            elif "yesterday" in query:
                 days = 1
             elif "today" in query:
                 days = 0
@@ -619,8 +700,8 @@ def get_this_period_range(period: str) -> Tuple[float, float]:
         
     return start_dt.timestamp(), end_dt.timestamp()
 
-def get_month_range(month_name: str) -> Tuple[float, float]:
-    """Get timestamp range for a named month."""
+def get_month_range(month_name: str, year: Optional[int] = None) -> Tuple[float, float]:
+    """Get timestamp range for a named month (the most recent one unless ``year`` is given)."""
     # Map month name to number
     month_map = {
         "january": 1, "february": 2, "march": 3, "april": 4,
@@ -630,11 +711,12 @@ def get_month_range(month_name: str) -> Tuple[float, float]:
     
     if month_name in month_map:
         month_num = month_map[month_name]
-        current_year = datetime.now().year
-        
-        # If the month is in the future for this year, use last year
-        current_month = datetime.now().month
-        year = current_year if month_num <= current_month else current_year - 1
+        if year is None:
+            current_year = datetime.now().year
+
+            # If the month is in the future for this year, use last year
+            current_month = datetime.now().month
+            year = current_year if month_num <= current_month else current_year - 1
         
         # Get first and last day of the month
         first_day = date(year, month_num, 1)
@@ -758,26 +840,31 @@ def extract_time_expression(query: str) -> Tuple[str, Tuple[Optional[float], Opt
         Tuple of (cleaned_query, (start_timestamp, end_timestamp))
         The cleaned_query has time expressions removed
     """
-    # Check for time expressions
+    # Check for time expressions. A daypart has to travel with the day:
+    # parse_time_expression("yesterday morning") is 05:00-11:59, but matching
+    # only "yesterday" left the whole day and the word "morning" as search text.
+    # "recently" must be tried before "recent" or the match stops at "recent"
+    # and the search text keeps "ly".
+    daypart = "morning|afternoon|evening|night|noon|midnight"
     time_expressions = [
-        r'\b\d+\s+days?\s+ago\b',
-        r'\byesterday\b',
-        r'\btoday\b',
+        rf'\b\d+\s+days?\s+ago(?:\s+(?:{daypart}))?\b',
+        rf'\b(?:{daypart})\s+(?:day\s+before\s+yesterday|yesterday|today)\b',
+        rf'\b(?:day\s+before\s+yesterday|yesterday|today)(?:\s+(?:{daypart}))?\b',
         r'\b\d+\s+weeks?\s+ago\b',
         r'\b\d+\s+months?\s+ago\b',
         r'\b\d+\s+years?\s+ago\b',
         r'\blast\s+(day|week|month|year|summer|spring|winter|fall|autumn)\b',
         r'\bthis\s+(day|week|month|year|summer|spring|winter|fall|autumn)\b',
         r'\b(january|february|march|april|may|june|july|august|september|october|november|december)\b',
-        r'\bbetween\s+.+?\s+and\s+.+?(?:\s|$)',
+        rf'\bbetween\s+\S[^&]{{0,50}}?\s+and\s+(?:{_RANGE_DAYPART_ENDPOINT.pattern}|{_RANGE_MONTH_YEAR.pattern}|{_RANGE_ENDPOINT}|now)\b',
         r'\bin\s+the\s+(morning|afternoon|evening|night|noon|midnight)\b',
-        r'\brecent|lately|recently\b',
+        r'\b(?:recently|lately|recent)\b',
         r'\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b',
         r'\b\d{4}-\d{1,2}-\d{1,2}\b',
         r'\b(spring|summer|winter|fall|autumn|christmas|new\s*year|valentine|halloween|thanksgiving|spring\s*break|summer\s*break|winter\s*break)\b',
         r'\b(first|second)\s+half\s+of\s+\d{4}\b',
         r'\b(first|second|third|fourth|1st|2nd|3rd|4th)\s+quarter(?:\s+of\s+\d{4})?\b',
-        r'\bfrom\s+.+\s+to\s+.+\b'
+        rf'\bfrom\s+\S[^&]{{0,50}}?\s+to\s+(?:{_RANGE_DAYPART_ENDPOINT.pattern}|{_RANGE_MONTH_YEAR.pattern}|{_RANGE_ENDPOINT}|now)\b'
     ]
     
     # Combine all patterns
@@ -823,4 +910,89 @@ def parse_boundary(value: str) -> float:
         return dt.timestamp()
     if len(value.strip()) == 10:  # date only: host-local calendar day
         return dt.timestamp()
+    return dt.replace(tzinfo=timezone.utc).timestamp()
+
+
+def statement_time(value) -> Optional[float]:
+    """Epoch of a transcript or ``metadata.source_time`` timestamp, or None (#1858).
+
+    Accepts ISO strings (offset honoured, naive read as UTC, as parse_boundary
+    does), epoch seconds and epoch milliseconds, as numbers or numeric strings.
+    Anything else is None: a missing time must leave the caller's old behaviour
+    in place, never order a statement as if it were from 1970.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            try:
+                return parse_boundary(text)
+            except ValueError:
+                return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if not seconds > 0:  # also rejects NaN
+            return None
+        return seconds / 1000.0 if seconds > 1e11 else seconds  # 1e11 s is year 5138
+    return None
+
+
+def memory_statement_time(memory) -> Optional[float]:
+    """When a stored memory was said, or None if unknown (#1858).
+
+    ``metadata.source_time`` counts only while ``metadata.source_content_hash``
+    still names the memory's content: a versioned update inherits custom
+    metadata, so after an edit the inherited time would describe text that is
+    gone. Otherwise ``created_at``, the time the current content was written.
+    """
+    metadata = getattr(memory, "metadata", None)
+    if isinstance(metadata, dict) and metadata.get("source_content_hash") == memory.content_hash:
+        said = statement_time(metadata.get("source_time"))
+        if said is not None:
+            return said
+    return statement_time(getattr(memory, "created_at", None))
+
+
+def parse_as_of(value: str) -> float:
+    """Epoch for an ``as_of`` point-in-time query (issue #1724).
+
+    Knowledge-time semantics: "what did the store contain at this instant".
+    Accepts ISO dates/datetimes plus the Carrel-style shorthands, where a
+    year or month means the **last day of that period**:
+
+    - ``"2024"`` -> 2024-12-31 23:59:59
+    - ``"2024-03"`` -> last day of March 2024, 23:59:59
+    - ``"2024-03-15"`` -> end of that calendar day (so memories created
+      during the day are included: ``created_at <= as_of``)
+    - full datetimes -> the exact instant (UTC unless an offset is given)
+
+    Bare dates resolve against the host's local day, matching parse_boundary.
+    Raises ValueError on unparseable input.
+    """
+    text = value.strip()
+    if re.fullmatch(r"\d{4}", text):  # YYYY -> Dec 31, end of day
+        year = int(text)
+        dt = datetime(year, 12, 31, 23, 59, 59, 999999)
+        return dt.timestamp()  # host-local, like parse_boundary's bare dates
+    if re.fullmatch(r"\d{4}-\d{2}", text):  # YYYY-MM -> last day of month, end of day
+        year, month = int(text[:4]), int(text[5:7])
+        if not 1 <= month <= 12:
+            raise ValueError(f"Invalid as_of month: {value!r}. Use YYYY, YYYY-MM, or an ISO date.")
+        # Last instant of the month: timestamps keep sub-second precision, so
+        # the bound includes the whole final second.
+        if month == 12:
+            last = datetime(year, 12, 31, 23, 59, 59, 999999)
+        else:
+            last = datetime(year, month + 1, 1, 23, 59, 59, 999999) - timedelta(days=1)
+        return last.timestamp()  # host-local, like parse_boundary's bare dates
+    dt = datetime.fromisoformat(text)  # raises ValueError when unparseable
+    if dt.tzinfo is not None:
+        return dt.timestamp()
+    if len(text) == 10:  # bare YYYY-MM-DD -> end of that calendar day
+        return dt.replace(hour=23, minute=59, second=59, microsecond=999999).timestamp()
     return dt.replace(tzinfo=timezone.utc).timestamp()

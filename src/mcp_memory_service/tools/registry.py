@@ -10,6 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+# The single source of truth for memory_graph actions. The schema enum below
+# and the write-scope exemption in server_impl both build on this list, so an
+# action added here is everywhere; tests/web/api/test_transport_consistency.py
+# pins the derivation.
+from ..server.handlers.graph import GRAPH_ACTIONS
+from ..server.handlers.ontology import ONTOLOGY_ACTIONS
+
 
 @dataclass(frozen=True)
 class ToolDef:
@@ -24,7 +31,11 @@ class ToolDef:
 TOOL_REGISTRY: list[ToolDef] = [
     ToolDef(
         name="memory_store",
-        description="""Store new information with optional tags.
+        description="""Store one new memory (a fact, decision, note) with optional tags.
+
+Use this for a single piece of information you already have as text. For a whole
+multi-turn conversation use memory_store_session, for files on disk memory_ingest,
+and for the structured summary at the end of a session memory_commit_session.
 
                     Accepts two tag formats in metadata:
                     - Array: ["tag1", "tag2"]
@@ -67,6 +78,10 @@ TOOL_REGISTRY: list[ToolDef] = [
                     "type": "string",
                     "description": "The memory content to store, such as a fact, note, or piece of information.",
                 },
+                "restore_deleted": {
+                    "type": "boolean",
+                    "description": "Bring back content that was deleted on this server. Default false: re-sending deleted content is refused with 'Not stored: this content was deleted on <date>; pass restore_deleted=true to bring it back'. Set true only when the user deliberately wants the deleted memory back.",
+                },
                 "conversation_id": {
                     "type": "string",
                     "description": "Optional conversation identifier. When provided, semantic deduplication is skipped, allowing multiple incremental memories from the same conversation to be stored even if their content is topically similar. Exact duplicate hashes are still rejected.",
@@ -96,7 +111,7 @@ TOOL_REGISTRY: list[ToolDef] = [
                         },
                         "type": {
                             "type": "string",
-                            "description": 'Optional memory type. Validated against the built-in ontology. Common base types: observation, decision, learning, error, pattern, planning, ceremony, milestone, stakeholder, meeting, research, communication. Common subtypes: note, reference, code_edit, command, document, insight, gotcha, bug, action_item, finding. Unknown types are silently coerced to \'observation\' and the response includes a warning. Register additional types via the MCP_CUSTOM_MEMORY_TYPES env var, e.g. \'{"foo": ["sub_a", "sub_b"]}\'. See docs/memory-ontology.md for the full taxonomy.',
+                            "description": 'Optional memory type. Validated against the built-in ontology. Common base types: observation, decision, learning, error, pattern, planning, ceremony, milestone, stakeholder, meeting, research, communication. Common subtypes: note, reference, code_edit, command, document, insight, gotcha, bug, action_item, finding. Unknown types are silently coerced to \'observation\' and the response includes a warning. Register a type at runtime without a restart with `memory ontology add <name> [--parent <base type>]`, or `POST /api/ontology/memory-types`. The MCP_CUSTOM_MEMORY_TYPES env var still sets types process-wide at startup, e.g. \'{"foo": ["sub_a", "sub_b"]}\'. See docs/memory-ontology.md for the full taxonomy.',
                         },
                     },
                 },
@@ -112,6 +127,9 @@ TOOL_REGISTRY: list[ToolDef] = [
     ToolDef(
         name="memory_store_session",
         description="""Store a full conversation session as a single memory unit.
+
+This keeps the raw turns. To record what was learned in a session (decisions,
+errors, corrections) use memory_commit_session instead.
 
 Use this instead of memory_store when you want to preserve the full context
 of a multi-turn conversation. All turns are stored together, making session-level
@@ -180,11 +198,21 @@ Example:
         name="memory_search",
         description="""Search memories with flexible modes and filters. Primary tool for finding stored information.
 
+Start here for any question about stored content. Use memory_list to browse or page
+without a query, memory_explore for an entity-level overview of a topic, and
+memory_graph to follow associations from a memory you already have the hash of.
+
 USE THIS WHEN:
 - User asks "what do you remember about X", "recall", "find memories"
 - Looking for past decisions, preferences, context from previous sessions
 - Need semantic, exact, or time-based search
 - User references "last time we discussed", "you should know"
+
+HASH LOOKUP:
+- Provide content_hash instead of query to retrieve one memory by its exact identifier
+- Hash misses return no results; they do not fall back to semantic search
+- query and content_hash are mutually exclusive; store scoping applies to both
+- Only store, entity, limit, max_response_chars, and include_beliefs may accompany content_hash
 
 MODES:
 - semantic (default): Finds conceptually similar content even if exact words differ
@@ -215,6 +243,7 @@ SUMMARIZATION (opt-in):
 
 Examples:
 {"query": "python async patterns"}
+{"content_hash": "aa6caea3d060e736c8b412e6b34a1354148ec04527a4bf547cfd4185140573d0"}
 {"query": "API endpoint", "mode": "exact"}
 {"time_expr": "last week", "limit": 20}
 {"query": "database config", "time_expr": "yesterday"}
@@ -227,7 +256,12 @@ Examples:
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search query (required for semantic/exact modes, optional for time-only searches)",
+                    "description": "Text search query (required for semantic/exact modes unless content_hash is supplied, optional for time-only searches)",
+                },
+                "content_hash": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Retrieve one memory by its exact content hash instead of searching text. Only store, entity, limit, max_response_chars, and include_beliefs may accompany content_hash; query and other search arguments are rejected.",
                 },
                 "mode": {
                     "type": "string",
@@ -274,6 +308,16 @@ Examples:
                     "default": 0,
                     "description": "Quality weight for reranking (0.0-1.0)",
                 },
+                "rerank": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Opt-in second-stage ONNX rerank of the top "
+                        "MCP_RERANK_CANDIDATES results. Requires "
+                        "MCP_RERANK_ENABLED on the server; off by default and a "
+                        "no-op when the server flag is unset."
+                    ),
+                },
                 "ranking_weights": {
                     "type": "object",
                     "description": "Custom weights for ranked mode (keys: semantic, time_decay, access_frequency, quality). Values are normalized to sum=1.0.",
@@ -303,11 +347,29 @@ Examples:
                 "include_superseded": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Include memories that have been superseded by newer contradicting memories. Default: false (superseded memories are hidden).",
+                    "description": "Include memories that have been superseded by newer contradicting memories. Default: false (superseded memories are hidden). When true, each result carries a status field ('current' or 'superseded') plus superseded_by and superseded_at when superseded.",
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": (
+                        "Point-in-time query (issue #1724): return what was known at this moment. "
+                        "Accepts an ISO date/datetime (e.g. '2026-09-15', '2026-09-15T10:00:00Z'), "
+                        "'YYYY' (the whole year, evaluated at its last second), or 'YYYY-MM' "
+                        "(evaluated at that month's last second). Results include memories with "
+                        "created_at <= as_of that had not been superseded by as_of. Status flags "
+                        "with include_superseded=true are evaluated at as_of as well."
+                    ),
                 },
                 "entity": {
                     "type": "string",
                     "description": "Filter by linked entity name. Returns only memories linked to this entity via entity extraction. Requires a populated entity graph: run memory_quality {\"action\": \"maintain\", \"dry_run\": false} first (the dry_run default of true stores nothing). Unavailable on the Cloudflare backend.",
+                },
+                "expand_hops": {
+                    "type": "integer",
+                    "default": 0,
+                    "minimum": 0,
+                    "maximum": 2,
+                    "description": "Return typed graph neighbours with each result (0 = off, 1 or 2 hops). Each neighbour carries the relationship type, its direction, the hop distance and a short excerpt; at most 5 per result, typed edges before generic 'related' ones, then the stronger edge first. Neighbours obey the same store, agent_id, include_superseded and as_of rules as the search. Auto-linked shares_entity edges are not followed. Ignored when a summary is returned. Needs the SQLite graph (sqlite_vec or hybrid).",
                 },
                 "fallback": {
                     "type": "boolean",
@@ -564,7 +626,7 @@ Examples:
                         }
                     }
 
-                    # Create a new version with updated content (sqlite_vec only)
+                    # Create a new version with updated content (sqlite_vec and milvus)
                     {
                         "content_hash": "abc123...",
                         "updates": {
@@ -624,7 +686,7 @@ Examples:
                 "versioned": {
                     "type": "boolean",
                     "default": False,
-                    "description": "When true, creates a new memory version instead of overwriting and marks the old one as superseded. Requires content in updates. Supported backends: sqlite_vec. Unsupported backends return an error.",
+                    "description": "When true, creates a new memory version instead of overwriting and marks the old one as superseded. Requires content in updates. Supported backends: sqlite_vec, milvus. Unsupported backends return an error.",
                 },
             },
             "required": ["content_hash", "updates"],
@@ -737,6 +799,9 @@ Examples:
         name="memory_ingest",
         description="""Ingest documents or directories into memory database.
 
+Reads files from disk and stores them as chunks. For text you already hold in the
+conversation use memory_store; for Claude Code session transcripts use memory_harvest.
+
 USE THIS WHEN:
 - User wants to import a document (PDF, TXT, MD, JSON)
 - Need to batch import a directory of documents
@@ -822,6 +887,10 @@ Examples:
         name="memory_harvest",
         description="""Extract learnings from Claude Code session transcripts.
 
+The server reads the transcript files itself and picks the candidates. If you can
+summarise the session yourself, call memory_commit_session instead; use this as the
+fallback, or to mine past sessions. For other documents use memory_ingest.
+
 USE THIS WHEN:
 - End of session — auto-capture decisions, bugs, conventions, learnings
 - User asks to "harvest" or "extract learnings" from sessions
@@ -904,7 +973,7 @@ Examples:
                 "auto_commit": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Bridge harvested candidates to commit_session_legacy (feeds bootstrap profile)",
+                    "description": "Bridge harvested candidates to memory_commit_session (feeds bootstrap profile)",
                 },
                 "agent_id": {
                     "type": "string",
@@ -924,6 +993,7 @@ ACTIONS:
 - analyze: Analyze quality distribution across all memories
 - maintain: Run maintenance cycle (cleanup + conflicts + stale + quality)
 - maintain_status: Get stats from last maintenance run
+- rebuild_entities: Rebuild has_entity and shares_entity for ALL live memories using current extraction settings. Preview by default (dry_run=true); back up first and pause other writers before dry_run=false. Requires a graph backend.
 
 Examples:
 {"action": "rate", "content_hash": "abc123", "rating": 1, "feedback": "Very useful"}
@@ -933,13 +1003,15 @@ Examples:
 {"action": "maintain"}
 {"action": "maintain", "dry_run": false}
 {"action": "maintain_status"}
+{"action": "rebuild_entities"}
+{"action": "rebuild_entities", "dry_run": false}
 """,
         input_schema={
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["rate", "get", "analyze", "maintain", "maintain_status"],
+                    "enum": ["rate", "get", "analyze", "maintain", "maintain_status", "rebuild_entities"],
                     "description": "Quality action to perform",
                 },
                 "content_hash": {
@@ -968,23 +1040,31 @@ Examples:
                 "dry_run": {
                     "type": "boolean",
                     "default": True,
-                    "description": "For 'maintain': preview mode — no modifications (default: true)",
+                    "description": "For 'maintain'/'rebuild_entities': preview mode — no modifications (default: true)",
                 },
             },
             "required": ["action"],
         },
-        annotations={"destructiveHint": False},
+        annotations={"destructiveHint": True},
     ),
     ToolDef(
         name="memory_graph",
         description="""Memory association graph operations - explore connections between memories.
 
+Works on relationships, starting from a memory hash or an entity name. To find
+memories by content use memory_search; for a topic overview built from entities use
+memory_explore, then memory_detail for one entity.
+
 ACTIONS:
 - connected: Find memories connected via associations (BFS traversal)
 - path: Find shortest path between two memories
 - subgraph: Get graph structure around a memory for visualization
+- extract_entities: Manually extract and store entities for a memory (write). Params: hash (string)
 - infer: Find transitive relationships (A→B→C implies A→C). Params: rel_type (string), max_hops (int, default 2)
 - suggest: Suggest potential relationships for a memory based on shared neighbors. Params: hash (string)
+- abduct: Find plausible common-cause explanations for a memory's relationships. Params: hash (string)
+- list_entities: List known entities. Params: limit (int, default 50)
+- entity_profile: Show memories linked to one entity. Params: entity_name (string)
 
 Examples:
 {"action": "connected", "hash": "abc123", "max_hops": 2}
@@ -998,7 +1078,7 @@ Examples:
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["connected", "path", "subgraph", "infer", "suggest"],
+                    "enum": list(GRAPH_ACTIONS),
                     "description": "Graph operation to perform",
                 },
                 "hash": {
@@ -1030,12 +1110,36 @@ Examples:
                 },
                 "rel_type": {
                     "type": "string",
-                    "description": "For 'infer': relationship type to traverse",
+                    "description": "Relationship type filter (for 'infer', 'connected', 'path', 'subgraph')",
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["outgoing", "incoming", "both"],
+                    "default": "both",
+                    "description": "For 'connected': traversal direction ('outgoing', 'incoming', or 'both')",
+                },
+                "entity_name": {
+                    "type": "string",
+                    "description": "For 'entity_profile': entity to profile",
+                },
+                "limit": {
+                    "type": "integer",
+                    "default": 50,
+                    "description": "For 'list_entities': max entities to return",
+                },
+                "as_of": {
+                    "type": "string",
+                    "description": (
+                        "For 'connected': point-in-time traversal (issue #1724). "
+                        "Only edges valid at this moment are followed (temporal "
+                        "edges carry valid_from/valid_until; untimed edges are "
+                        "always followed). Same formats as memory_search as_of."
+                    ),
                 },
             },
             "required": ["action"],
         },
-        annotations={"readOnlyHint": True},
+        annotations={"readOnlyHint": False},
     ),
     ToolDef(
         name="memory_conflicts",
@@ -1165,7 +1269,7 @@ Examples:
         annotations={"destructiveHint": True},
     ),
     ToolDef(
-        name="get_quarantined_memories",
+        name="memory_quarantine_list",
         description="""List memories that have been quarantined due to contradicting active beliefs. Use to review flagged memories.""",
         input_schema={
             "type": "object",
@@ -1180,7 +1284,7 @@ Examples:
         annotations={"readOnlyHint": True},
     ),
     ToolDef(
-        name="unquarantine_memory",
+        name="memory_quarantine_release",
         description="""Release a memory from quarantine. Use when a quarantined memory is valid (e.g., the contradicted belief was wrong).""",
         input_schema={
             "type": "object",
@@ -1195,8 +1299,13 @@ Examples:
         annotations={"readOnlyHint": False},
     ),
     ToolDef(
-        name="commit_session_legacy",
-        description="""Record end-of-session learnings from an ephemeral agent. Stores decisions, errors, corrections as structured observations.""",
+        name="memory_commit_session",
+        description="""Record end-of-session learnings from an ephemeral agent. Stores decisions, errors, corrections as structured observations.
+
+Call this once when a session ends, with your own summary of it. The server then runs
+its learning pipeline in the background, and memory_bootstrap_profile serves the result
+to later sessions. Use memory_store_session to keep the raw conversation turns, and
+memory_harvest when the server should extract learnings from transcript files itself.""",
         input_schema={
             "type": "object",
             "properties": {
@@ -1239,7 +1348,7 @@ Examples:
         annotations={"destructiveHint": False},
     ),
     ToolDef(
-        name="get_bootstrap_profile",
+        name="memory_bootstrap_profile",
         description="""Generate a behavioral bootstrap profile for an ephemeral agent.
 Requires write scope because it resets session counters when a fresh start is due.
 For a read-only profile, read memory://agent/{agent_id}/bootstrap instead.""",
@@ -1251,10 +1360,6 @@ For a read-only profile, read memory://agent/{agent_id}/bootstrap instead.""",
                     "items": {"type": "string"},
                     "minItems": 1,
                     "description": "Agent identifiers",
-                },
-                "project_id": {
-                    "type": "string",
-                    "description": "Optional project scope",
                 },
                 "task_summary": {
                     "type": "string",
@@ -1275,7 +1380,7 @@ For a read-only profile, read memory://agent/{agent_id}/bootstrap instead.""",
         annotations={"readOnlyHint": False},
     ),
     ToolDef(
-        name="get_onboarding_guide",
+        name="memory_onboarding_guide",
         description="""Get integration guide for a specific client type. """,
         input_schema={
             "type": "object",
@@ -1291,7 +1396,11 @@ For a read-only profile, read memory://agent/{agent_id}/bootstrap instead.""",
     ),
     ToolDef(
         name="memory_distill",
-        description="""Extract insights from existing memories via LLM rewriter (batch mode). """,
+        description="""Extract insights from existing memories via LLM rewriter (batch mode).
+
+Maintenance tool: it rewrites memories that are already stored and takes no new
+content from you. The server also runs it on a schedule. To add information use
+memory_store or memory_commit_session. dry_run defaults to true.""",
         input_schema={
             "type": "object",
             "properties": {
@@ -1394,6 +1503,9 @@ Examples:
         name="memory_detail",
         description="""Get the full ranked detail for a single entity.
 
+Takes an entity_id from memory_explore. For one memory by its content hash use
+memory_search with content_hash.
+
 USE THIS WHEN:
 - User drills into one entity from a knowledge map ("tell me more about X")
 - Need the full ranked list of chunks for an entity plus its related entities
@@ -1449,5 +1561,98 @@ Examples:
             "required": ["entity_id"],
         },
         annotations={"readOnlyHint": True},
+    ),
+    ToolDef(
+        name="memory_ontology",
+        description="""Inspect and extend the memory & entity ontology (types, relationships, inference patterns, retention, tag namespaces, entity aliases).
+
+ACTIONS:
+- get: Return the active merged ontology (read-only). Optional: section ('all', 'memory_types', 'relationships', 'type_patterns', 'retention', 'tag_namespaces', 'entity_aliases')
+- resolve_alias: Resolve an entity name/alias to its canonical form and known surface forms (read-only). Params: name
+- add_type / remove_type: Add or remove custom memory types in the DB overlay (write). Params: name, parent (optional)
+- add_relationship / remove_relationship: Add or remove custom relationship types (write). Params: name, valid_patterns, description, symmetric
+- set_type_pattern / clear_type_pattern: Set or clear inference patterns (write). Params: source, target, relationship, confidence
+- set_retention / clear_retention: Set or clear retention days for a memory type (write). Params: memory_type, days
+- add_alias / remove_alias: Map an entity synonym/alias to a canonical entity name (write). Params: alias, canonical
+
+Examples:
+{"action": "get", "section": "memory_types"}
+{"action": "resolve_alias", "name": "pg"}
+{"action": "add_alias", "alias": "pg", "canonical": "PostgreSQL"}
+{"action": "add_type", "name": "runbook", "parent": "pattern"}
+""",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(ONTOLOGY_ACTIONS),
+                    "default": "get",
+                    "description": "Ontology operation to perform",
+                },
+                "section": {
+                    "type": "string",
+                    "enum": ["all", "memory_types", "relationships", "type_patterns", "retention", "tag_namespaces", "entity_aliases"],
+                    "default": "all",
+                    "description": "For 'get': slice of the ontology to return",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Type, relationship, or entity name",
+                },
+                "parent": {
+                    "type": "string",
+                    "description": "For 'add_type': parent base type (omit for a new base type)",
+                },
+                "valid_patterns": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "For 'add_relationship': list of 'source → target' patterns (or '->')",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "For 'add_relationship': relationship description",
+                },
+                "symmetric": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "For 'add_relationship': whether relationship is bidirectional",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "For 'set_type_pattern'/'clear_type_pattern': source base type",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "For 'set_type_pattern'/'clear_type_pattern': target base type",
+                },
+                "relationship": {
+                    "type": "string",
+                    "description": "For 'set_type_pattern': relationship name",
+                },
+                "confidence": {
+                    "type": "number",
+                    "description": "For 'set_type_pattern': confidence in (0, 1]",
+                },
+                "memory_type": {
+                    "type": "string",
+                    "description": "For 'set_retention'/'clear_retention': target memory type",
+                },
+                "days": {
+                    "type": "integer",
+                    "description": "For 'set_retention': retention period in days (1..3650)",
+                },
+                "alias": {
+                    "type": "string",
+                    "description": "For 'add_alias'/'remove_alias': alias/synonym name",
+                },
+                "canonical": {
+                    "type": "string",
+                    "description": "For 'add_alias': canonical entity name",
+                },
+            },
+            "required": ["action"],
+        },
+        annotations={"readOnlyHint": False},
     ),
 ]

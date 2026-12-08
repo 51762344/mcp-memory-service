@@ -13,12 +13,20 @@ from typing import Any, Dict, List, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 
-def _sanitize_log_value(value: object) -> str:
-    """Sanitize a user-provided value for safe inclusion in log messages."""
-    return str(value).replace("\n", "\\n").replace("\r", "\\r").replace("\x1b", "\\x1b")
+from mcp_memory_service.compat import _sanitize_log_value
+from mcp_memory_service.models.ontology import get_parent_type, validate_relationship
 
-
-TRAVERSABLE_EDGE_TYPES = {'relates_to', 'superseded_by', 'causes', 'fixes', 'related'}
+TRAVERSABLE_EDGE_TYPES = {
+    'relates_to',
+    'superseded_by',
+    'causes',
+    'fixes',
+    'related',
+    'supports',
+    'follows',
+    'derived_from',
+    'shares_entity',
+}
 NON_TRAVERSABLE = {'contradicts', 'contradicted_by'}
 
 
@@ -30,12 +38,14 @@ class SemanticReasoner:
     causal inference, and relationship suggestions.
     """
 
-    def __init__(self, graph_storage):
+    def __init__(self, graph_storage, memory_storage=None):
         """
         Initialize with graph storage dependency.
 
         Args:
             graph_storage: GraphStorage instance for relationship queries
+            memory_storage: Optional MemoryStorage instance for memory-level lookups
+                (used by abstract_to_concept)
 
         Raises:
             ValueError: If graph_storage is None or missing required methods
@@ -47,6 +57,7 @@ class SemanticReasoner:
         if not hasattr(graph_storage, 'shortest_path'):
             raise ValueError("graph_storage must have shortest_path method")
         self.graph = graph_storage
+        self.memory_storage = memory_storage
 
     async def _get_connected(self, hash: str, rel_type: str, direction: str = "both", max_hops: int = 1) -> List[str]:
         """
@@ -73,7 +84,7 @@ class SemanticReasoner:
             # connected is List[Tuple[str, int]]
             return [mem_hash for mem_hash, distance in connected]
         except Exception as e:
-            logger.error(f"Failed to get connected memories: {e}")
+            logger.error("Failed to get connected memories: %s", _sanitize_log_value(e))
             return []
 
     async def detect_contradictions(self, hash: str) -> List[str]:
@@ -94,7 +105,7 @@ class SemanticReasoner:
             # Find memories with "contradicts" relationship
             return await self._get_connected(hash, "contradicts")
         except Exception as e:
-            logger.error(f"Failed to detect contradictions for {hash}: {e}")
+            logger.error("Failed to detect contradictions for %s: %s", _sanitize_log_value(hash), _sanitize_log_value(e))
             return []
 
     async def find_fixes(self, error_hash: str) -> List[str]:
@@ -116,7 +127,7 @@ class SemanticReasoner:
             # Use direction="incoming" to find sources that fix this target
             return await self._get_connected(error_hash, "fixes", direction="incoming")
         except Exception as e:
-            logger.error(f"Failed to find fixes for {error_hash}: {e}")
+            logger.error("Failed to find fixes for %s: %s", _sanitize_log_value(error_hash), _sanitize_log_value(e))
             return []
 
     async def find_causes(self, error_hash: str) -> List[str]:
@@ -138,29 +149,58 @@ class SemanticReasoner:
             # Use direction="incoming" to find what caused this error
             return await self._get_connected(error_hash, "causes", direction="incoming")
         except Exception as e:
-            logger.error(f"Failed to find causes for {error_hash}: {e}")
+            logger.error("Failed to find causes for %s: %s", _sanitize_log_value(error_hash), _sanitize_log_value(e))
             return []
 
-    async def abstract_to_concept(self, hash: str) -> Optional[str]:
+    async def abstract_to_concept(
+        self, hash: str, memory_storage=None
+    ) -> Optional[str]:
         """
         Get parent base type for a memory's subtype.
 
-        Requires memory metadata with memory_type field.
-        For now, return None as placeholder (will be integrated later).
+        Looks up the memory via ``memory_storage`` (or ``self.memory_storage``)
+        and resolves its ``memory_type`` (including slash-notation such as
+        ``"learning/insight"``) to the ontology's base type. Returns ``None``
+        when no storage is available or the memory/type is unknown.
 
         Args:
             hash: Memory content hash
+            memory_storage: Optional MemoryStorage instance overriding ``self.memory_storage``
 
         Returns:
-            Parent type string or None
+            Parent base type string or None
 
         Example:
-            >>> parent = await reasoner.abstract_to_concept("hash")
+            >>> parent = await reasoner.abstract_to_concept("hash", storage)
             "observation"  # if memory type was "code_edit"
         """
-        # Placeholder: Will be integrated with memory storage in Integration phase
-        # For now, return None
-        return None
+        storage = memory_storage if memory_storage is not None else self.memory_storage
+        if storage is None or not hasattr(storage, "get_by_hash"):
+            return None
+        try:
+            memory = await storage.get_by_hash(hash)
+        except Exception as e:
+            logger.error(
+                "Failed to fetch memory %s for concept abstraction: %s",
+                _sanitize_log_value(hash),
+                _sanitize_log_value(e),
+            )
+            return None
+        if memory is None:
+            return None
+
+        memory_type = getattr(memory, "memory_type", None)
+        if not memory_type and isinstance(getattr(memory, "metadata", None), dict):
+            memory_type = memory.metadata.get("type")
+        if not isinstance(memory_type, str) or not memory_type.strip():
+            return None
+
+        if "/" in memory_type:
+            first_segment = memory_type.split("/", 1)[0]
+            parent = get_parent_type(first_segment)
+            if parent is not None:
+                return parent
+        return get_parent_type(memory_type)
 
     async def infer_transitive(
         self,
@@ -191,7 +231,7 @@ class SemanticReasoner:
                 f"Edge type '{rel_type}' is non-traversable. "
                 f"Non-traversable types: {sorted(NON_TRAVERSABLE)}"
             )
-        if rel_type not in TRAVERSABLE_EDGE_TYPES:
+        if rel_type not in TRAVERSABLE_EDGE_TYPES and not validate_relationship(rel_type):
             logger.warning("Edge type '%s' not in TRAVERSABLE_EDGE_TYPES, proceeding anyway", _sanitize_log_value(rel_type))
         if not hasattr(self.graph, 'transitive_closure'):
             logger.warning("GraphStorage does not support transitive_closure")
@@ -203,7 +243,7 @@ class SemanticReasoner:
                 for src, tgt, dist in results
             ]
         except Exception as e:
-            logger.error(f"Failed to infer transitive relationships: {e}")
+            logger.error("Failed to infer transitive relationships: %s", _sanitize_log_value(e))
             return []
 
     async def abduct(self, effect_hash: str, max_depth: int = 2) -> List[Dict[str, Any]]:

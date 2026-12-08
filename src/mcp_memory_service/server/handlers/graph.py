@@ -34,10 +34,7 @@ from ...config import SQLITE_VEC_PATH, STORAGE_BACKEND
 logger = logging.getLogger(__name__)
 
 
-def _sanitize_log_value(value: object) -> str:
-    """Sanitize a user-provided value for safe inclusion in log messages."""
-    return str(value).replace("\n", "\\n").replace("\r", "\\r").replace("\x1b", "\\x1b")
-
+from ...compat import _sanitize_log_value
 
 async def get_graph_storage() -> Optional[GraphStorage]:
     """
@@ -74,6 +71,20 @@ async def get_graph_storage() -> Optional[GraphStorage]:
     return None
 
 
+# Every action handle_memory_graph accepts. The tool schema enum in
+# tools/registry.py and the write-scope exemption in server_impl.py both
+# derive from this list — tests/web/api/test_mcp_transport_consistency.py
+# pins the three against each other so they cannot drift again.
+GRAPH_ACTIONS = [
+    "connected", "path", "subgraph", "extract_entities", "infer",
+    "suggest", "abduct", "list_entities", "entity_profile",
+]
+
+# Actions that only read the graph. extract_entities stores entity links,
+# so it is deliberately absent (GHSA-2mw6-h564-86wv).
+GRAPH_READ_ACTIONS = tuple(a for a in GRAPH_ACTIONS if a != "extract_entities")
+
+
 async def handle_memory_graph(server, arguments: dict) -> List[types.TextContent]:
     """Unified handler for graph operations."""
     action = arguments.get("action")
@@ -82,7 +93,7 @@ async def handle_memory_graph(server, arguments: dict) -> List[types.TextContent
         return [types.TextContent(type="text", text="Error: action parameter is required")]
 
     # Validate action
-    valid_actions = ["connected", "path", "subgraph", "extract_entities", "infer", "suggest", "abduct", "list_entities", "entity_profile"]
+    valid_actions = GRAPH_ACTIONS
     if action not in valid_actions:
         return [types.TextContent(
             type="text",
@@ -99,7 +110,12 @@ async def handle_memory_graph(server, arguments: dict) -> List[types.TextContent
 
             return await handle_find_connected_memories(server, {
                 "hash": hash_val,
-                "max_hops": arguments.get("max_hops", 2)
+                "max_hops": arguments.get("max_hops", 2),
+                "rel_type": arguments.get("rel_type"),
+                "direction": arguments.get("direction", "both"),
+                # Issue #1724: forward the point-in-time bound — dropping it
+                # here silently disabled as_of for the memory_graph tool.
+                "as_of": arguments.get("as_of"),
             })
 
         elif action == "path":
@@ -112,7 +128,8 @@ async def handle_memory_graph(server, arguments: dict) -> List[types.TextContent
             return await handle_find_shortest_path(server, {
                 "hash1": hash1,
                 "hash2": hash2,
-                "max_depth": arguments.get("max_depth", 5)
+                "max_depth": arguments.get("max_depth", 5),
+                "rel_type": arguments.get("rel_type"),
             })
 
         elif action == "subgraph":
@@ -123,7 +140,8 @@ async def handle_memory_graph(server, arguments: dict) -> List[types.TextContent
 
             return await handle_get_memory_subgraph(server, {
                 "hash": hash_val,
-                "radius": arguments.get("radius", 2)
+                "radius": arguments.get("radius", 2),
+                "rel_type": arguments.get("rel_type"),
             })
 
         elif action == "extract_entities":
@@ -373,10 +391,47 @@ async def handle_find_connected_memories(
 
     # Get optional parameters
     max_hops = arguments.get("max_hops", 2)
+    rel_type = arguments.get("rel_type")
+    direction = arguments.get("direction") or "both"
+    as_of = arguments.get("as_of")
+
+    if direction not in ("outgoing", "incoming", "both"):
+        result = {
+            "success": False,
+            "error": f"Invalid direction '{direction}', must be 'outgoing', 'incoming', or 'both'",
+            "connected": [],
+            "count": 0,
+        }
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
 
     try:
+        # Parse as_of (issue #1724): point-in-time traversal. Invalid values
+        # fail the call rather than silently ignoring the bound.
+        as_of_ts = None
+        if as_of is not None:
+            from ...utils.time_parser import parse_as_of
+            try:
+                as_of_ts = parse_as_of(as_of)
+            except ValueError as e:
+                result = {
+                    "success": False,
+                    "error": f"Invalid as_of value: {e}",
+                    "connected": [],
+                    "count": 0,
+                }
+                return [types.TextContent(
+                    type="text",
+                    text=json.dumps(result, indent=2)
+                )]
+
         # Perform graph traversal
-        connected = await graph.find_connected(memory_hash, max_hops=max_hops)
+        connected = await graph.find_connected(
+            memory_hash,
+            max_hops=max_hops,
+            relationship_type=rel_type,
+            direction=direction,
+            as_of=as_of_ts,
+        )
 
         # Format results
         result = {
@@ -469,19 +524,26 @@ async def handle_find_shortest_path(
 
     # Get optional parameters
     max_depth = arguments.get("max_depth", 5)
+    rel_type = arguments.get("rel_type")
+    relationship_types = (
+        [rel_type] if isinstance(rel_type, str) and rel_type else (list(rel_type) if rel_type else None)
+    )
 
     try:
         # Find shortest path
-        path = await graph.shortest_path(hash1, hash2, max_depth=max_depth)
+        path = await graph.shortest_path(
+            hash1, hash2, max_depth=max_depth, relationship_types=relationship_types
+        )
 
         # Format results
         if path is not None:
+            path_length = len(path)
             result = {
                 "success": True,
                 "path": path,
-                "length": len(path)
+                "length": path_length
             }
-            logger.info("Found path of length %s between memories", len(path))
+            logger.info("Found path of length %s between memories", path_length)
         else:
             result = {
                 "success": True,
@@ -581,24 +643,26 @@ async def handle_get_memory_subgraph(
 
     # Get optional parameters
     radius = arguments.get("radius", 2)
+    rel_type = arguments.get("rel_type")
 
     try:
         # Extract subgraph
-        subgraph = await graph.get_subgraph(memory_hash, radius=radius)
+        subgraph = await graph.get_subgraph(
+            memory_hash, radius=radius, relationship_type=rel_type
+        )
 
         # Format results
+        node_count = len(subgraph["nodes"])
+        edge_count = len(subgraph["edges"])
         result = {
             "success": True,
             "nodes": subgraph["nodes"],
             "edges": subgraph["edges"],
-            "node_count": len(subgraph["nodes"]),
-            "edge_count": len(subgraph["edges"])
+            "node_count": node_count,
+            "edge_count": edge_count
         }
 
-        logger.info(
-            f"Extracted subgraph: {len(subgraph['nodes'])} nodes, "
-            f"{len(subgraph['edges'])} edges"
-        )
+        logger.info("Extracted subgraph: %d nodes, %d edges", node_count, edge_count)
 
         return [types.TextContent(
             type="text",
@@ -628,7 +692,7 @@ async def _retrieve_candidates(storage, query: str, n_results: int, tags, store)
     this composes the moment multi-store scoping reaches the retrieve path
     (#62) without breaking on backends that do not yet support it.
     """
-    import inspect
+    import inspect  # inline import: keep optional dependencies lazy
 
     kwargs = {"n_results": n_results, "tags": tags}
     try:
@@ -644,6 +708,7 @@ async def _select_explore_entities(
     graph: Any,
     chunk_pool: List[Dict[str, Any]],
     max_entities: int,
+    store: Optional[str] = None,
 ) -> tuple[List[Dict[str, Any]], Dict[str, set]]:
     """Select entities linked to the highest-relevance retrieved chunks.
 
@@ -672,7 +737,7 @@ async def _select_explore_entities(
         memory_hash = chunk.get("hash")
         if not memory_hash:
             continue
-        for name in await graph.get_entities_for_memory(memory_hash):
+        for name in await graph.get_entities_for_memory(memory_hash, store=store):
             if not name:
                 continue
             entity_id = normalize_entity_id(name)
@@ -686,11 +751,29 @@ async def _select_explore_entities(
 
     if entities:
         return entities, hashes_by_entity
-    return await graph.list_entities(limit=max_entities), {}
+    return await graph.list_entities(limit=max_entities, store=store), {}
+
+
+def extract_extractive_summary(
+    chunks: List[Dict[str, Any]],
+    max_sentences: int = 3,
+    max_len: int = 150,
+) -> str:
+    """Extract a deterministic summary from top chunks (first sentence of up to max_sentences chunks)."""
+    sentences = []
+    for c in chunks[:max_sentences]:
+        text = (c.get("content") or "").strip()
+        # Take first sentence (split on period)
+        first_sent = text.split(". ")[0] if text else ""
+        if first_sent and not first_sent.endswith("."):
+            first_sent += "."
+        sentences.append(first_sent[:max_len])
+    return " ".join(s for s in sentences if s)
 
 
 async def _build_knowledge_map(
-    graph, entities_raw, chunk_pool, chunks_per_entity, scoring=None, hashes_by_entity=None
+    graph, entities_raw, chunk_pool, chunks_per_entity, scoring=None,
+    hashes_by_entity=None, store=None
 ):
     """Assemble the memory_explore response shape from discovered entities.
 
@@ -706,7 +789,7 @@ async def _build_knowledge_map(
     knowledge_map = []
     for ent in entities_raw:
         name = ent.get("entity_name", "")
-        profile = await graph.get_entity_profile(name) if graph else {}
+        profile = await graph.get_entity_profile(name, store=store) if graph else {}
         entity_types = profile.get("entity_types") or []
 
         # Entity-specific chunk filtering
@@ -717,7 +800,7 @@ async def _build_knowledge_map(
             # without the very chunk that caused it to be selected -- leaving
             # top_chunks empty and summary blank. Union in the links found
             # while selecting, which are retrieved chunks by construction.
-            entity_hashes = set(await graph.find_memories_by_entity(name))
+            entity_hashes = set(await graph.find_memories_by_entity(name, store=store))
             entity_hashes |= (hashes_by_entity or {}).get(normalize_entity_id(name), set())
             entity_chunks = [chunk_by_hash[h] for h in entity_hashes if h in chunk_by_hash]
 
@@ -749,15 +832,7 @@ async def _build_knowledge_map(
             top_chunks.sort(key=lambda c: c.get("composite_score", 0), reverse=True)
 
         # Extractive summary: first sentence of top chunks (max 150 chars each, join 3)
-        sentences = []
-        for c in top_chunks[:3]:
-            text = (c.get("content") or "").strip()
-            # Take first sentence (split on period)
-            first_sent = text.split(". ")[0] if text else ""
-            if first_sent and not first_sent.endswith("."):
-                first_sent += "."
-            sentences.append(first_sent[:150])
-        summary = " ".join(s for s in sentences if s)
+        summary = extract_extractive_summary(top_chunks)
 
         knowledge_map.append({
             "entity_id": normalize_entity_id(name),
@@ -815,7 +890,7 @@ async def handle_memory_explore(server, arguments: dict) -> List[types.TextConte
         # 2. Entity discovery — scoped to entities linked from retrieved chunks.
         graph = await get_graph_storage()
         entities_raw, hashes_by_entity = await _select_explore_entities(
-            graph, chunk_pool, max_entities
+            graph, chunk_pool, max_entities, store=store
         )
 
         knowledge_map = await _build_knowledge_map(
@@ -825,6 +900,7 @@ async def handle_memory_explore(server, arguments: dict) -> List[types.TextConte
             chunks_per_entity,
             scoring=scoring,
             hashes_by_entity=hashes_by_entity,
+            store=store,
         )
         knowledge_map = knowledge_map[:max_entities]
 
@@ -850,28 +926,44 @@ async def handle_memory_explore(server, arguments: dict) -> List[types.TextConte
         )]
 
 
-async def _resolve_entity_name(graph, entity_id: str):
-    """Resolve a canonical slug back to its stored entity name (or None)."""
-    entities = await graph.list_entities(limit=500)
-    return next(
+async def _resolve_entity_name(graph, entity_id: str, store=None):
+    """Resolve a canonical slug (or alias slug) back to its stored entity name (or None)."""
+    from ...models.ontology import get_entity_aliases
+
+    entities = await graph.list_entities(limit=500, store=store)
+    direct = next(
         (e.get("entity_name", "") for e in entities
          if normalize_entity_id(e.get("entity_name", "")) == entity_id),
         None,
     )
+    if direct is not None:
+        return direct
+
+    for alias_key, canonical in get_entity_aliases().items():
+        if normalize_entity_id(alias_key) == entity_id and any(
+            e.get("entity_name") == canonical for e in entities
+        ):
+            return canonical
+    return None
 
 
-async def _hydrate_chunks(storage, memory_hashes, scoring=None, graph=None, entity_degree=0):
+async def _hydrate_chunks(
+    storage, memory_hashes, scoring=None, graph=None, entity_degree=0, store=None
+):
     """Fetch real chunk content for an entity's linked memories.
 
     Ranks by quality_score when available (simple sort, no composite scoring).
     Returns shape: {hash, content, relevance} where relevance = quality_score or None.
+    ``store`` confines each row read to the caller's partition (``None`` or
+    ``"all"`` is unscoped).
 
     When scoring="composite": enrich with composite_score + score_components,
     re-rank by composite (opt-in, Issue #55).
     """
     chunks = []
     for h in memory_hashes:
-        mem = await storage.get_by_hash(h)
+        # ``all`` is the tools' unscoped sentinel; the storage API spells it None.
+        mem = await storage.get_by_hash(h, store=None if store == "all" else store)
         content = (mem.content or "")[:500] if mem else None
         quality = getattr(mem, "quality_score", None) if mem else None
         chunks.append({
@@ -904,18 +996,22 @@ async def _hydrate_chunks(storage, memory_hashes, scoring=None, graph=None, enti
     return chunks
 
 
-async def _discover_related_entities(graph, memory_hashes, max_hops: int):
+async def _discover_related_entities(graph, memory_hashes, max_hops: int, store=None):
     """Discover related entities via shared neighbours with dedup and ranking.
 
     Resolves memory hashes to linked entity names via graph.get_entities_for_memory.
     Deduplicates by entity_id, merging shared_count for same entity.
     Returns top 10 sorted by shared_count descending.
+
+    ``store`` confines both the neighbour walk and the entity resolution, so a
+    store-scoped caller never sees entities reachable only through another
+    partition (#2118).
     """
     entity_map: dict = {}  # entity_id -> {name, shared_count}
     for h in memory_hashes[:max_hops + 1]:
-        for cand_hash, shared, _deg in await graph.common_neighbors(h):
+        for cand_hash, shared, _deg in await graph.common_neighbors(h, store=store):
             # Resolve candidate memory hash -> linked entity names
-            entity_names = await graph.get_entities_for_memory(cand_hash)
+            entity_names = await graph.get_entities_for_memory(cand_hash, store=store)
             for entity_name in entity_names:
                 eid = normalize_entity_id(entity_name)
                 if eid in entity_map:
@@ -930,6 +1026,55 @@ async def _discover_related_entities(graph, memory_hashes, max_hops: int):
     # Sort by shared_count descending, limit to 10
     related = sorted(entity_map.values(), key=lambda x: x["shared_count"], reverse=True)
     return related[:10]
+
+
+async def get_entity_detail(
+    storage,
+    graph,
+    entity_id: str,
+    limit: int = 50,
+    include_related: bool = True,
+    max_hops: int = 1,
+    store: Optional[str] = None,
+    scoring: Optional[str] = None,
+    entity_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fetch full ranked detail for a single entity (read-only, core logic).
+
+    Resolves entity_id -> entity name (or uses entity_name if directly supplied),
+    filters by store when scoped, hydrates memory chunks, and discovers related entities.
+
+    Returns:
+        Dict with "entity_id", "name", "chunks", "related_entities"
+    Raises:
+        ValueError: if entity_id is unknown or store scoping is unsupported
+    """
+    name = entity_name or await _resolve_entity_name(graph, entity_id, store=store)
+    if name is None:
+        raise ValueError(f"Unknown entity_id: {entity_id}")
+
+    # Per-store confinement (read). The entity graph carries no store of its
+    # own, so the graph layer confines every entity lookup through the store of
+    # the memory behind each link (#2118), and the chunk rows are read with the
+    # same ``store`` (#2120).
+    memory_hashes = await graph.find_memories_by_entity(name, limit=limit, store=store)
+
+    entity_degree = len(memory_hashes)  # proxy for centrality
+    chunks = await _hydrate_chunks(
+        storage, memory_hashes, scoring=scoring, graph=graph,
+        entity_degree=entity_degree, store=store,
+    )
+    related_entities = (
+        await _discover_related_entities(graph, memory_hashes, max_hops, store=store)
+        if include_related else []
+    )
+
+    return {
+        "entity_id": entity_id,
+        "name": name,
+        "chunks": chunks,
+        "related_entities": related_entities,
+    }
 
 
 async def handle_memory_detail(server, arguments: dict) -> List[types.TextContent]:
@@ -954,6 +1099,7 @@ async def handle_memory_detail(server, arguments: dict) -> List[types.TextConten
     include_related = arguments.get("include_related", True)
     max_hops = arguments.get("max_hops", 1)
     scoring = arguments.get("scoring")  # opt-in: "composite" (#55)
+    detail_store = arguments.get("store")
 
     graph = await get_graph_storage()
     if graph is None:
@@ -967,41 +1113,35 @@ async def handle_memory_detail(server, arguments: dict) -> List[types.TextConten
         )]
 
     try:
-        name = await _resolve_entity_name(graph, entity_id)
-        if name is None:
-            return [types.TextContent(
-                type="text",
-                text=json.dumps({
-                    "success": False, "error": f"Unknown entity_id: {entity_id}",
-                    "entity_id": entity_id, "chunks": [], "related_entities": [],
-                }, indent=2)
-            )]
-
-        memory_hashes = await graph.find_memories_by_entity(name, limit=limit)
-        entity_degree = len(memory_hashes)  # proxy for centrality
-        chunks = await _hydrate_chunks(
-            server.storage, memory_hashes, scoring=scoring, graph=graph, entity_degree=entity_degree
-        )
-        related_entities = (
-            await _discover_related_entities(graph, memory_hashes, max_hops)
-            if include_related else []
+        detail = await get_entity_detail(
+            server.storage,
+            graph,
+            entity_id=entity_id,
+            limit=limit,
+            include_related=include_related,
+            max_hops=max_hops,
+            store=detail_store,
+            scoring=scoring,
         )
 
         logger.info(
             "memory_detail: entity_id=%s name=%s chunks=%d related=%d",
-            _sanitize_log_value(entity_id), _sanitize_log_value(name),
-            len(chunks), len(related_entities)
+            _sanitize_log_value(entity_id), _sanitize_log_value(detail["name"]),
+            len(detail["chunks"]), len(detail["related_entities"])
         )
         return [types.TextContent(
             type="text",
-            text=json.dumps({
-                "entity_id": entity_id,
-                "name": name,
-                "chunks": chunks,
-                "related_entities": related_entities,
-            }, indent=2)
+            text=json.dumps(detail, indent=2)
         )]
 
+    except ValueError as e:
+        return [types.TextContent(
+            type="text",
+            text=json.dumps({
+                "success": False, "error": str(e),
+                "entity_id": entity_id, "chunks": [], "related_entities": [],
+            }, indent=2)
+        )]
     except Exception as e:
         # See the memory_explore path above: wrap both str(e) and the traceback
         # and drop exc_info so a newline in the message cannot forge a log record.

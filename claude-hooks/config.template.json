@@ -2,10 +2,10 @@
   "memoryService": {
     "protocol": "auto",
     "preferredProtocol": "http",
-    "fallbackEnabled": true,
+    "fallbackEnabled": false,
     "http": {
       "endpoint": "https://your-server:8443",
-      "apiKey": "auto-detect",
+      "apiKey": "",
       "healthCheckTimeout": 3000,
       "useDetailedHealthCheck": true
     },
@@ -213,5 +213,13 @@
     "customSafePatterns": [],
     "customDestructivePatterns": [],
     "logDecisions": false
+  },
+  "inbox": {
+    "enabled": false,
+    "tags": ["msg:cluster"],
+    "maxItems": 10,
+    "checkIntervalMinutes": 5,
+    "overlapMinutes": 30,
+    "agentId": null
   }
 }

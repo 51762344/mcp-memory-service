@@ -32,8 +32,10 @@ from ..config import (
     ENABLE_AUTO_SPLIT,
     MCP_QUALITY_BOOST_ENABLED
 )
-from ..storage.base import MemoryStorage
+from ..storage.base import MemoryStorage, RecreateRefused, recreate_kwargs
+from ..storage.semantic_dedup import SemanticDedupResult
 from ..models.memory import Memory
+from ..models.ontology import coerce_memory_type
 from ..plugins import PluginContext, PluginRegistry
 from ..utils.content_splitter import split_content
 from ..utils.hashing import generate_content_hash
@@ -45,14 +47,7 @@ from ..quality.async_scorer import async_scorer
 
 logger = logging.getLogger(__name__)
 
-def _sanitize_log_value(value: str) -> str:
-    """Strip control characters from user-provided values before logging.
-
-    Prevents log injection via newlines, carriage returns, or other
-    control characters embedded in user input (CWE-117).
-    """
-    return value.replace("\n", "\\n").replace("\r", "\\r").replace("\x1b", "\\x1b")
-
+from ..compat import _sanitize_log_value
 
 # Module-level constants for tag processing
 _MAX_JSON_LENGTH = 4096  # 4KB limit for tag JSON to prevent DoS
@@ -166,6 +161,9 @@ class StoreMemorySingleSuccess(TypedDict):
     """Return type for successful single memory storage."""
     success: bool
     memory: MemoryResult
+    # #1938: set when semantic dedup stored this memory in place of an older one.
+    dedup_outcome: NotRequired[str]
+    matched_hash: NotRequired[str]
 
 
 class StoreMemoryChunkedSuccess(TypedDict):
@@ -175,12 +173,86 @@ class StoreMemoryChunkedSuccess(TypedDict):
     total_chunks: int
     original_hash: str
     failed_chunks: NotRequired[int]  # Number of chunks that failed to store
+    # #1938: one entry per chunk whose semantic dedup decided something.
+    dedup_outcome: NotRequired[str]
+    matched_hash: NotRequired[str]
+    dedup_decisions: NotRequired[List[Dict[str, Any]]]
 
 
 class StoreMemoryFailure(TypedDict):
     """Return type for failed memory storage."""
     success: bool
     error: str
+    # #1560: present only when the write was refused because the content has a delete
+    # on record and the caller did not pass restore_deleted. Keys: event_id, hlc
+    # ([hlc_physical, hlc_logical, agent_id]), deleted_at (ISO-8601 UTC).
+    refused_recreate: NotRequired[Dict[str, Any]]
+    # #1938: ``deduplicated`` names the existing hash that caused the refusal.
+    dedup_outcome: NotRequired[str]
+    matched_hash: NotRequired[str]
+    dedup_decisions: NotRequired[List[Dict[str, Any]]]
+
+
+def _attach_dedup_outcome(response: dict, message) -> dict:
+    """Copy a semantic-dedup decision onto a store_memory response, when there is one."""
+    if isinstance(message, SemanticDedupResult):
+        response["dedup_outcome"] = message.outcome
+        response["matched_hash"] = message.matched_hash
+    return response
+
+
+def _chunk_dedup_decision(index: int, message) -> Optional[Dict[str, Any]]:
+    """One chunk's semantic-dedup decision, or None when dedup did not decide."""
+    if not isinstance(message, SemanticDedupResult):
+        return None
+    return {
+        "chunk_index": index,
+        "dedup_outcome": message.outcome,
+        "matched_hash": message.matched_hash,
+    }
+
+
+def _with_chunk_dedup(response: dict, decisions: List[Dict[str, Any]]) -> dict:
+    """Attach per-chunk dedup decisions. A single decision also fills the top-level fields."""
+    if not decisions:
+        return response
+    response["dedup_decisions"] = decisions
+    if len(decisions) == 1:
+        response["dedup_outcome"] = decisions[0]["dedup_outcome"]
+        response["matched_hash"] = decisions[0]["matched_hash"]
+    return response
+
+
+def _chunk_metadata(
+    metadata: Dict[str, Any],
+    index: int,
+    total: int,
+    content_hash: str,
+    chunk_hash: str,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Metadata for one chunk of a split memory."""
+    chunk_metadata = dict(metadata, chunk_index=index, total_chunks=total, original_hash=content_hash)
+    # source_content_hash names the text a source_time belongs to (#1858). Each
+    # chunk carries the whole text's time, so it must name the chunk, or the
+    # time is read as describing other text.
+    if chunk_metadata.get("source_content_hash") == content_hash:
+        chunk_metadata["source_content_hash"] = chunk_hash
+    if extra:
+        chunk_metadata.update(extra)
+    return chunk_metadata
+
+
+def _refused_recreate_failure(message: RecreateRefused) -> StoreMemoryFailure:
+    """Turn the storage layer's refusal into the entry points' answer (#1560)."""
+    return {
+        "success": False,
+        "error": (
+            f"Not stored: this content was deleted on {message.deleted_at}; "
+            f"pass restore_deleted=true to bring it back"
+        ),
+        "refused_recreate": message.as_dict(),
+    }
 
 
 # List Memories Return Types
@@ -301,6 +373,7 @@ class MemoryService:
         stale_days: Optional[int] = None,
         store: Optional[str] = "default",
         agent_id: Optional[str] = None,
+        include_superseded: bool = False,
     ) -> Union[ListMemoriesSuccess, ListMemoriesError]:
         """
         List memories with pagination and optional filtering.
@@ -317,6 +390,8 @@ class MemoryService:
             memory_type: Filter by memory type
             stale_days: Filter to memories not accessed in the last N days.
                 Uses COALESCE(last_accessed, created_at) for memories never read.
+            include_superseded: Also list memories replaced by a newer version.
+                Default False lists current versions only, like search (#1803).
 
         Returns:
             Dictionary with memories and pagination info
@@ -337,6 +412,7 @@ class MemoryService:
                 stale_days=stale_days,
                 store=store,
                 agent_id=agent_id,
+                include_superseded=include_superseded,
             )
 
             # Get accurate total count for pagination
@@ -347,6 +423,7 @@ class MemoryService:
                 stale_days=stale_days,
                 store=store,
                 agent_id=agent_id,
+                include_superseded=include_superseded,
             )
 
             # Format results for API response
@@ -388,6 +465,7 @@ class MemoryService:
         conversation_id: Optional[str] = None,
         agent_id: Optional[str] = None,
         store: str = "default",
+        restore_deleted: bool = False,
     ) -> Union[StoreMemorySingleSuccess, StoreMemoryChunkedSuccess, StoreMemoryFailure]:
         """
         Store a new memory with validation and content processing.
@@ -407,11 +485,25 @@ class MemoryService:
             conversation_id: Optional conversation identifier. When supplied, semantic
                 deduplication is skipped so all turns of the same conversation
                 can be saved independently. Exact hash dedup is always preserved.
+            restore_deleted: #1560. This method is the external entry point (REST,
+                MCP tool, harvest, auto-capture), so by default it asks the storage
+                NOT to bring back content that has a delete on record
+                (``recreate=False``): a stale client re-sending what the server
+                deleted gets ``{"success": False, "error": ..., "refused_recreate":
+                {event_id, hlc, deleted_at}}`` and the tombstone stays. ``True``
+                purges the tombstone and stamps the create as a deliberate re-create
+                (ADR-0012 v2 ``recreate_of``). Direct ``storage.store()`` callers are
+                untouched: they keep ``recreate=None``, today's behaviour.
 
         Returns:
             Dictionary with operation result
         """
+        recreate = True if restore_deleted else False
         try:
+            # A new write is where an unknown type becomes `observation`; Memory()
+            # keeps whatever it is given so stored rows survive hydration.
+            memory_type = coerce_memory_type(memory_type)
+
             # Normalize tags from parameter (handles all formats)
             final_tags = normalize_tags(tags)
 
@@ -467,13 +559,12 @@ class MemoryService:
                 )
                 stored_memories = []
                 failed_chunks = []
+                refused_chunks = []  # #1560: chunks that met a delete on record
+                dedup_decisions = []
 
                 for i, chunk in enumerate(chunks):
                     chunk_hash = generate_content_hash(chunk)
-                    chunk_metadata = final_metadata.copy()
-                    chunk_metadata["chunk_index"] = i
-                    chunk_metadata["total_chunks"] = len(chunks)
-                    chunk_metadata["original_hash"] = content_hash
+                    chunk_metadata = _chunk_metadata(final_metadata, i, len(chunks), content_hash, chunk_hash)
 
                     memory = Memory(
                         content=chunk,
@@ -483,7 +574,13 @@ class MemoryService:
                         metadata=chunk_metadata
                     )
 
-                    success, message = await self.storage.store(memory, skip_semantic_dedup=skip_dedup, store=store)
+                    success, message = await self.storage.store(
+                        memory, skip_semantic_dedup=skip_dedup, store=store,
+                        **recreate_kwargs(self.storage, recreate)
+                    )
+                    decision = _chunk_dedup_decision(i, message)
+                    if decision is not None:
+                        dedup_decisions.append(decision)
                     if success:
                         stored_memories.append(self._format_memory_response(memory))
                         # Queue chunk for AI quality scoring if enabled
@@ -494,26 +591,37 @@ class MemoryService:
                                 logger.debug("Background quality scoring for chunk failed silently: %s", _sanitize_log_value(str(e)))
                     else:
                         failed_chunks.append({"index": i, "reason": message})
+                        if isinstance(message, RecreateRefused):
+                            refused_chunks.append({"index": i, **message.as_dict()})
 
                 # If NO chunks were stored, return failure
                 if not stored_memories:
-                    reasons = ", ".join(set(fc["reason"] for fc in failed_chunks))
-                    return {
+                    refusals = [fc["reason"] for fc in failed_chunks
+                                if isinstance(fc["reason"], RecreateRefused)]
+                    if len(refusals) == len(failed_chunks):
+                        # #1560: every chunk met a delete on record — one refusal, not
+                        # a generic failure, so REST can answer 409 for the whole write.
+                        return _refused_recreate_failure(refusals[0])
+                    reasons = ", ".join(set(str(fc["reason"]) for fc in failed_chunks))
+                    return _with_chunk_dedup({
                         "success": False,
                         "error": f"Failed to store all {len(chunks)} chunks: {reasons}"
-                    }
+                    }, dedup_decisions)
 
                 # If SOME chunks were stored, return partial success
                 for mem_dict in stored_memories:
                     await self._plugin_registry.fire('on_store', mem_dict)
 
-                return {
+                return _with_chunk_dedup({
                     "success": True,
                     "memories": stored_memories,
                     "total_chunks": len(chunks),
                     "original_hash": content_hash,
-                    "failed_chunks": len(failed_chunks)
-                }
+                    "failed_chunks": len(failed_chunks),
+                    # #1560: a partial write that skipped deleted chunks must say so — the
+                    # stored chunks alone would read as the whole content.
+                    "refused_chunks": refused_chunks,
+                }, dedup_decisions)
             else:
                 # Store as single memory
                 memory = Memory(
@@ -524,7 +632,14 @@ class MemoryService:
                     metadata=final_metadata
                 )
 
-                success, message = await self.storage.store(memory, skip_semantic_dedup=skip_dedup, store=store)
+                success, message = await self.storage.store(
+                    memory, skip_semantic_dedup=skip_dedup, store=store,
+                    **recreate_kwargs(self.storage, recreate)
+                )
+
+                # #1560: a refused re-create is not a duplicate — nothing to re-examine.
+                if not success and isinstance(message, RecreateRefused):
+                    return _refused_recreate_failure(message)
 
                 # Issue #1216 (1b): a value-swap ("X is A" then "X is B") is
                 # near-identical text to what it contradicts, so semantic dedup
@@ -538,8 +653,13 @@ class MemoryService:
                     contradicted_hash = await self._contradiction_behind_duplicate(memory, message)
                     if contradicted_hash:
                         success, message = await self.storage.store(
-                            memory, skip_semantic_dedup=True, store=store
+                            memory, skip_semantic_dedup=True, store=store,
+                            **recreate_kwargs(self.storage, recreate)
                         )
+                        # #1560: semantic dedup runs before the delete-record check, so
+                        # the refusal can surface only on this retry.
+                        if not success and isinstance(message, RecreateRefused):
+                            return _refused_recreate_failure(message)
                         if not success:
                             contradicted_hash = None
 
@@ -568,12 +688,11 @@ class MemoryService:
                         # quarantine leaves the memory stored *and* active.
                         key = "filed_as_contradiction" if filed_ok else "contradiction_filing_failed"
                         response[key] = filing
-                    return response
+                    return _attach_dedup_outcome(response, message)
                 else:
-                    return {
-                        "success": False,
-                        "error": message
-                    }
+                    return _attach_dedup_outcome(
+                        {"success": False, "error": message}, message
+                    )
 
         except ValueError as e:
             # Handle validation errors specifically
@@ -605,6 +724,7 @@ class MemoryService:
         memory_type: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
         reason: Optional[str] = None,
+        store: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[str]]:
         """Versioned update that gets the same post-store steps as store_memory().
 
@@ -619,17 +739,23 @@ class MemoryService:
         """
         if not hasattr(self.storage, "update_memory_versioned"):
             return False, "Storage backend does not support versioned updates", None
+
+        store_kw: Dict[str, Any] = {}
+        if store not in (None, "all"):
+            store_kw = {"store": store}
+
         # Storage inherits omitted tags/type from the old version; keep that
         # version around so the re-read fallback below can do the same.
         previous = None
         if tags is None or memory_type is None:
-            previous = await self.storage.get_by_hash(existing_hash)
+            previous = await self.storage.get_by_hash(existing_hash, **store_kw)
         ok, msg, new_hash = await self.storage.update_memory_versioned(
             existing_hash,
             content,
             new_tags=tags,
             new_memory_type=memory_type,
             reason=reason,
+            **store_kw,
         )
         if not ok or not new_hash:
             return ok, msg, new_hash
@@ -649,7 +775,7 @@ class MemoryService:
         # is reported and worked around rather than turned into a failed evolve.
         if final_metadata:
             meta_ok, meta_msg = await self.storage.update_memory_metadata(
-                new_hash, {"metadata": final_metadata}, preserve_timestamps=True
+                new_hash, {"metadata": final_metadata}, preserve_timestamps=True, **store_kw
             )
             if not meta_ok:
                 logger.warning(
@@ -658,7 +784,7 @@ class MemoryService:
                 )
                 msg = f"{msg} (metadata update failed: {meta_msg})"
 
-        memory = await self.storage.get_by_hash(new_hash)
+        memory = await self.storage.get_by_hash(new_hash, **store_kw)
         if memory is None:
             # Re-read failed; score the version as written instead of skipping it.
             memory = self._as_written(new_hash, content, tags, memory_type, final_metadata, previous)
@@ -669,7 +795,8 @@ class MemoryService:
     def _as_written(new_hash, content, tags, memory_type, metadata, previous) -> Memory:
         """The evolved version as storage wrote it, for when it can't be re-read."""
         if tags is None and previous is not None:
-            tags = previous.tags
+            # Storage does not carry the conflict marker into a new version (#1840).
+            tags = [t for t in (previous.tags or []) if t != "conflict:unresolved"]
         if memory_type is None and previous is not None:
             memory_type = previous.memory_type
         return Memory(
@@ -870,10 +997,15 @@ class MemoryService:
             tags = normalize_tags(tags)
 
             # Preserve the existing ANY search, including its result ordering.
+            # Current versions only, like memory_search (#1803).
             if match_all:
-                memories = await self.storage.search_by_tags(tags=tags, operation="AND")
+                memories = await self.storage.search_by_tags(
+                    tags=tags, operation="AND", include_superseded=False
+                )
             else:
-                memories = await self.storage.search_by_tag(tags=tags)
+                memories = await self.storage.search_by_tag(
+                    tags=tags, include_superseded=False
+                )
 
             # Format results
             results = []

@@ -59,17 +59,22 @@ GUARDED_MODULES = [
     "mcp_memory_service/sync/exporter.py",
     "mcp_memory_service/backup/scheduler.py",
     "mcp_memory_service/web/api/analytics.py",
+    "mcp_memory_service/web/api/health.py",
     "mcp_memory_service/storage/mixins/base.py",
     "mcp_memory_service/storage/mixins/metadata.py",
     "mcp_memory_service/web/oauth/middleware.py",
+    "mcp_memory_service/web/oauth/storage/sqlite.py",
     "mcp_memory_service/health/integrity.py",
     "mcp_memory_service/models/memory.py",
     "mcp_memory_service/storage/mixins/delete.py",
     "mcp_memory_service/api/client.py",
     "mcp_memory_service/api/operations.py",
+    "mcp_memory_service/api/sync_wrapper.py",
     "mcp_memory_service/storage/mixins/store.py",
     "mcp_memory_service/utils/db_utils.py",
     "mcp_memory_service/utils/health_check.py",
+    "mcp_memory_service/utils/debug.py",
+    "mcp_memory_service/utils/content_splitter.py",
     "mcp_memory_service/server/handlers/utility.py",
     "mcp_memory_service/server/handlers/documents.py",
     "mcp_memory_service/web/api/server.py",
@@ -79,11 +84,63 @@ GUARDED_MODULES = [
     "mcp_memory_service/web/api/memories.py",
     "mcp_memory_service/web/sse.py",
     "mcp_memory_service/server/environment.py",
+    "mcp_memory_service/server/cache_manager.py",
+    "mcp_memory_service/server/client_detection.py",
+    "mcp_memory_service/utils/cache_manager.py",
     "mcp_memory_service/mcp_server.py",
+    "mcp_memory_service/lm_studio_compat.py",
     "mcp_memory_service/embeddings/onnx_embeddings.py",
+    "mcp_memory_service/embeddings/external_api.py",
     "mcp_memory_service/config/search.py",
     "mcp_memory_service/config/quality.py",
+    "mcp_memory_service/quality/metadata_codec.py",
+    "mcp_memory_service/quality/ai_evaluator.py",
     "mcp_memory_service/config/backup.py",
+    "mcp_memory_service/config/oauth.py",
+    "mcp_memory_service/config/ontology.py",
+    "mcp_memory_service/ingestion/semtools_loader.py",
+    "mcp_memory_service/ingestion/json_loader.py",
+    "mcp_memory_service/ingestion/csv_loader.py",
+    "mcp_memory_service/ingestion/text_loader.py",
+    "mcp_memory_service/ingestion/pdf_loader.py",
+    "mcp_memory_service/ingestion/chunker.py",
+    "mcp_memory_service/ingestion/registry.py",
+    "mcp_memory_service/reasoning/inference.py",
+    "mcp_memory_service/reasoning/entity_linker.py",
+    "mcp_memory_service/reasoning/nli.py",
+    "mcp_memory_service/reasoning/multi_strategy.py",
+    "mcp_memory_service/harvest/parser.py",
+    "mcp_memory_service/harvest/patterns/__init__.py",
+    "mcp_memory_service/harvest/harvester.py",
+    "mcp_memory_service/harvest/extractor.py",
+    "mcp_memory_service/harvest/auto_capture.py",
+    "mcp_memory_service/server_impl.py",
+    "mcp_memory_service/utils/system_detection.py",
+    "mcp_memory_service/web/oauth/discovery.py",
+    "mcp_memory_service/web/oauth/storage/factory.py",
+    "mcp_memory_service/storage/milvus_graph.py",
+    "mcp_memory_service/models/ontology.py",
+    "mcp_memory_service/config/documents.py",
+    "mcp_memory_service/consolidation/associations.py",
+    "mcp_memory_service/storage/migration_runner.py",
+    "mcp_memory_service/sync/litestream_config.py",
+    "mcp_memory_service/utils/directory_ingestion.py",
+    "mcp_memory_service/consolidation/quarantine.py",
+    "mcp_memory_service/consolidation/relationship_inference.py",
+    "mcp_memory_service/storage/mixins/retrieve.py",
+    "mcp_memory_service/storage/shared.py",
+    "mcp_memory_service/consolidation/consolidator.py",
+    "mcp_memory_service/consolidation/decay.py",
+    "mcp_memory_service/consolidation/health.py",
+    "mcp_memory_service/consolidation/insights.py",
+    "mcp_memory_service/consolidation/scheduler.py",
+    "mcp_memory_service/quality/onnx_ranker.py",
+    "mcp_memory_service/server/handlers/graph.py",
+    "mcp_memory_service/server/handlers/quality.py",
+    "mcp_memory_service/storage/sync/bootstrap.py",
+    "mcp_memory_service/web/api/configuration.py",
+    "mcp_memory_service/web/api/documents.py",
+    "mcp_memory_service/storage/sync/orchestrator.py",
 ]
 
 # The levels check 6.5 looks at, verbatim.
@@ -139,6 +196,12 @@ EXTERNAL_NAMES = frozenset({
     # server at registration, but it is still data the log did not produce.
     "client_id",
     "scope",
+    # web/oauth/storage/sqlite.py logs the authorization `code` a client
+    # presents to the token endpoint when it turns out to be already consumed.
+    # It arrives in the request body, so it is outside data like the two above.
+    # No other guarded module logs a bare `code` (`status_code` is a different
+    # token), so listing it decides for nobody else.
+    "code",
     # web/sse.py logs the address a connection came from, taken off the request.
     "client_ip",
     # ...and the Last-Event-ID header the client resumes from.
@@ -178,7 +241,65 @@ EXTERNAL_NAMES = frozenset({
     "MCP_HYBRID_FUSION_METHOD",
     "MCP_QUALITY_AI_PROVIDER",
     "BACKUP_INTERVAL",
+    # The document a caller asks the ingestion/ loaders to read: every loader
+    # logs it when it starts and when the parser fails. No guarded module logs
+    # the name bare in a %-style call, so listing it decides for nobody else.
+    # `error_msg` above already covers the stderr of the semtools subprocess.
+    "file_path",
+    # What harvest/parser.py and harvest/patterns/ log about files they did not
+    # name: the session or pattern file (`filepath`) and the `memory_type` key
+    # read out of a pattern YAML. No other guarded module logs either bare.
+    "filepath",
+    "memory_type",
+    # An entity name EntityExtractor pulled out of a memory's content or tags
+    # (reasoning/entity_linker.py logs it when the lookup fails and when the
+    # per-entity link cap is hit). No guarded module logs the name bare in a
+    # %-style call, so listing it decides for nobody else.
+    "entity_name",
+    # The label a caller hands utils/cache_manager.py's get_or_create() for its
+    # log lines. No other guarded module logs the name, so listing it decides
+    # for nobody else.
+    "context_label",
+    # The endpoint embeddings/external_api.py posts to, from
+    # MCP_EXTERNAL_EMBEDDING_URL or the constructor. No other guarded module
+    # logs the name, so listing it decides for nobody else.
+    "api_url",
+    # ingestion/registry.py's canonical form of the path a caller asks it to
+    # load, logged when the file does not exist. No other guarded module logs
+    # the name, so listing it decides for nobody else.
+    "resolved_path",
 })
+
+# Names that are outside data in one module only, checked on top of
+# EXTERNAL_NAMES for that module. `backend` is the storage backend a caller
+# hands utils/cache_manager.py's get_or_create(); elsewhere it is internal
+# (`self.backend` in ingestion/pdf_loader.py and reasoning/nli.py), so listing
+# it globally would flag those two. `model_name` is MCP_EXTERNAL_EMBEDDING_MODEL
+# in embeddings/external_api.py; reasoning/nli.py logs its own model name bare,
+# and quality/onnx_ranker.py is not guarded yet (see `_hf_repo` above).
+MODULE_EXTERNAL_NAMES = {
+    "mcp_memory_service/utils/cache_manager.py": frozenset({"backend"}),
+    "mcp_memory_service/embeddings/external_api.py": frozenset({"model_name"}),
+    "mcp_memory_service/server_impl.py": frozenset({"MILVUS_URI", "MILVUS_COLLECTION_NAME"}),
+    # The dict config/ontology.py parses from MCP_CUSTOM_MEMORY_TYPES; its keys
+    # are logged. models/ontology.py and the ontology tests use the same name
+    # for built-in data, so it is listed for this module only.
+    "mcp_memory_service/config/ontology.py": frozenset({"custom_types"}),
+    # `metadata.issuer` in web/oauth/discovery.py comes from OAUTH_ISSUER in the
+    # environment, and `db_dir` in web/oauth/storage/factory.py is derived from
+    # the caller's `db_path`.
+    "mcp_memory_service/web/oauth/discovery.py": frozenset({"issuer"}),
+    "mcp_memory_service/web/oauth/storage/factory.py": frozenset({"db_dir"}),
+    # `name` in storage/migration_runner.py is parsed out of a filename inside
+    # `migrations_dir`, and `config_path` in sync/litestream_config.py may be
+    # passed in by the caller.
+    "mcp_memory_service/storage/migration_runner.py": frozenset({"name"}),
+    "mcp_memory_service/sync/litestream_config.py": frozenset({"config_path"}),
+    # `reason` in consolidation/consolidator.py comes from store()'s return value
+    # (raw exception text from the storage layer). `inferred_rel` is the string
+    # label returned by the relationship-inference model, which may be arbitrary.
+    "mcp_memory_service/consolidation/consolidator.py": frozenset({"reason", "inferred_rel"}),
+}
 
 # Fields of an outside object that cannot carry injectable text. An HTTP status
 # is an integer in a fixed range, so `response.status_code` is not the `response`
@@ -209,13 +330,21 @@ def _is_sanitised(node: ast.expr) -> bool:
 
 
 def _is_guarded_logger_call(node: ast.AST) -> bool:
-    """True for `logger.<level>(...)` or `logging.<level>(...)` at one of the levels the gate guards."""
-    return (
+    """True for `logger.<level>(...)`, `logging.<level>(...)`, or `self.logger.<level>(...)`."""
+    if not (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr in GUARDED_LEVELS
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id in ("logger", "logging")
+    ):
+        return False
+    target = node.func.value
+    if isinstance(target, ast.Name) and target.id in ("logger", "logging"):
+        return True
+    return (
+        isinstance(target, ast.Attribute)
+        and target.attr == "logger"
+        and isinstance(target.value, ast.Name)
+        and target.value.id == "self"
     )
 
 
@@ -230,8 +359,8 @@ def _unsanitised_placeholders(call: ast.Call) -> bool:
     return False
 
 
-def _external_arguments(call: ast.Call) -> bool:
-    """True if a %-argument names outside data and is not wrapped."""
+def _external_arguments(call: ast.Call, names: frozenset[str]) -> bool:
+    """True if a %-argument mentions one of `names` and is not wrapped."""
     for argument in call.args[1:]:
         if _is_sanitised(argument):
             continue
@@ -239,12 +368,12 @@ def _external_arguments(call: ast.Call) -> bool:
         if source.rsplit(".", 1)[-1] in SAFE_ATTRIBUTES:
             continue
         tokens = set(re.findall(r"[A-Za-z_][A-Za-z_0-9]*", source))
-        if tokens & EXTERNAL_NAMES and not (tokens & {SANITIZER}):
+        if tokens & names and not (tokens & {SANITIZER}):
             return True
     return False
 
 
-def _lazy_findings(source: str) -> list[str]:
+def _lazy_findings(source: str, extra_names: frozenset[str] = frozenset()) -> list[str]:
     """Unsanitised outside data handed to a %-style logger call.
 
     Moving off f-strings takes the values out of reach of the two scans above,
@@ -253,12 +382,16 @@ def _lazy_findings(source: str) -> list[str]:
     a person -- so it works off EXTERNAL_NAMES: names this codebase uses for
     data it did not produce. It catches the regression that matters (an
     exception or payload logged raw) and stays quiet about counters.
+
+    `extra_names` adds names that are outside data in the scanned module only
+    (see MODULE_EXTERNAL_NAMES).
     """
+    names = EXTERNAL_NAMES | extra_names
     tree = ast.parse(source)
     return [
         f"{node.lineno}: logger.{node.func.attr}(...)"
         for node in ast.walk(tree)
-        if _is_guarded_logger_call(node) and _external_arguments(node)
+        if _is_guarded_logger_call(node) and _external_arguments(node, names)
     ]
 
 
@@ -304,7 +437,7 @@ def test_no_unsanitised_interpolation_into_logs(module):
 @pytest.mark.parametrize("module", GUARDED_MODULES)
 def test_no_unsanitised_outside_data_in_lazy_log_calls(module):
     """The %-style calls this issue introduced must still wrap outside data."""
-    findings = _lazy_findings(_read(module))
+    findings = _lazy_findings(_read(module), MODULE_EXTERNAL_NAMES.get(module, frozenset()))
     assert not findings, (
         f"{module}: {len(findings)} logger calls passing outside data unwrapped\n  "
         + "\n  ".join(findings[:15])
@@ -449,6 +582,25 @@ def test_lazy_scan_flags_oauth_client_values():
 
 
 @pytest.mark.unit
+def test_lazy_scan_flags_oauth_authorization_code():
+    """The authorization code web/oauth/storage/sqlite.py logs on a reused code.
+
+    It comes from the token request, so a client chooses it. The module's only
+    call that logs it is already wrapped, so the module scan stays green
+    whether or not the name is listed. This is the sample that fails if the
+    entry is dropped from EXTERNAL_NAMES; `status_code` stays a separate token.
+    """
+    bare = 'logger.warning("Authorization code already consumed: %s", code)\n'
+    wrapped = (
+        'logger.warning("Authorization code already consumed: %s", '
+        '_sanitize_log_value(code))\n'
+    )
+    assert _lazy_findings(bare)
+    assert not _lazy_findings(wrapped)
+    assert not _lazy_findings('logger.info("HTTP %s", status_code)\n')
+
+
+@pytest.mark.unit
 def test_lazy_scan_flags_sse_client_address():
     """What web/sse.py logs about a connection: the address and the Last-Event-ID.
 
@@ -527,6 +679,54 @@ def test_lazy_scan_flags_store_backend_errors():
 
 
 @pytest.mark.unit
+def test_lazy_scan_flags_milvus_graph_backend_errors():
+    """What storage/milvus_graph.py logs when a pymilvus call raises.
+
+    The `exc` of each `except Exception` block is wrapped, as the entity-link
+    blocks in the same module already did. The hop list that
+    `find_shortest_path` reconstructs is named `hops`, not `path`: the guard
+    reads `path` as a file path, and this list holds content hashes.
+    """
+    assert _lazy_findings('logger.error("Failed to store association: %s", exc)\n')
+    assert not _lazy_findings('logger.error("Failed to store association: %s", _sanitize_log_value(exc))\n')
+    assert _lazy_findings('logger.debug("Found path of length %d: %s → %s", len(path), hash1, hash2)\n')
+    assert not _lazy_findings('logger.debug("Found path of length %d: %s → %s", len(hops), hash1, hash2)\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_quarantine_hashes():
+    """What consolidation/quarantine.py logs about the memory it checks.
+
+    The `content_hash[:8]` prefix is wrapped, as storage/hybrid.py already
+    does for the same slice; `content_hash` is listed. The count the NLI check
+    returns is read into `pairs_detected` before it is logged: `result` is
+    listed, an integer field of it is not outside data.
+    """
+    assert _lazy_findings('logger.error("Failed to quarantine memory %s: %s", content_hash[:8], _sanitize_log_value(msg))\n')
+    assert not _lazy_findings('logger.error("Failed to quarantine memory %s: %s", _sanitize_log_value(content_hash[:8]), _sanitize_log_value(msg))\n')
+    assert _lazy_findings('logger.info("NLI background check: pairs_detected=%s", result.get("pairs_detected", 0))\n')
+    assert not _lazy_findings('logger.info("NLI background check: pairs_detected=%s", pairs_detected)\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_retrieve_tags_and_shared_decode_error():
+    """What storage/mixins/retrieve.py and storage/shared.py log about a search.
+
+    `tags` is listed: the list itself is wrapped, as storage/mixins/delete.py
+    already does for the same list, and the count of tags given is read into
+    `tags_given` before it is logged, the way #2001 did for the NLI pair count.
+    The decode error `_safe_json_loads` reports is the `metadata` text read
+    back off a row, so `exc` is wrapped there too.
+    """
+    assert _lazy_findings('logger.warning("Too many tags provided for search (%s), limiting to %s", len(tags), _MAX_TAGS_FOR_SEARCH)\n')
+    assert not _lazy_findings('logger.warning("Too many tags provided for search (%s), limiting to %s", tags_given, _MAX_TAGS_FOR_SEARCH)\n')
+    assert _ast_findings('logger.info(f"Found {len(results)} memories with tags: {[_sanitize_log_value(t) for t in tags]}")\n')
+    assert not _lazy_findings('logger.info("Found %d memories with tags: %s", len(results), _sanitize_log_value(tags))\n')
+    assert _lazy_findings('logger.error("JSON decode error in %s: %s", context, exc)\n')
+    assert not _lazy_findings('logger.error("JSON decode error in %s: %s", context, _sanitize_log_value(exc))\n')
+
+
+@pytest.mark.unit
 def test_lazy_scan_flags_integrity_export_path():
     """What health/integrity.py logs about the file it exports memories to."""
     assert _lazy_findings('logger.info("to %s", export_path)\n')
@@ -584,3 +784,310 @@ def test_lazy_scan_flags_config_environment_strings():
         assert _lazy_findings(bare)
         assert not _lazy_findings(wrapped)
     assert not _lazy_findings('logger.info("Backup configuration: retention=%s days", BACKUP_RETENTION)\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_config_oauth_and_ontology_values():
+    """What config/oauth.py and config/ontology.py log at import time.
+
+    oauth.py logs the ValueError from validate_oauth_configuration(), whose
+    text carries MCP_OAUTH_ISSUER and a key path verbatim; `e` is already
+    listed. ontology.py logs the base-type names parsed from
+    MCP_CUSTOM_MEMORY_TYPES; `custom_types` is listed for that module only,
+    through MODULE_EXTERNAL_NAMES. The JWT algorithm and the two counts stay
+    unlisted on purpose.
+    """
+    extra = MODULE_EXTERNAL_NAMES["mcp_memory_service/config/ontology.py"]
+    for bare, wrapped in (
+        ('logger.error("OAuth configuration validation failed: %s", e)\n',
+         'logger.error("OAuth configuration validation failed: %s", _sanitize_log_value(e))\n'),
+        ('logger.info("  Custom base types: %s", ", ".join(custom_types.keys()))\n',
+         'logger.info("  Custom base types: %s", _sanitize_log_value(", ".join(custom_types.keys())))\n'),
+    ):
+        assert _lazy_findings(bare, extra)
+        assert not _lazy_findings(wrapped, extra)
+    assert not _lazy_findings('logger.info("  Custom base types: %s", ", ".join(custom_types.keys()))\n')
+    assert not _lazy_findings('logger.debug("OAuth JWT algorithm validation: %s", algorithm)\n')
+    assert not _lazy_findings('logger.info("  Custom types: %d base types, %d subtypes", total_base, total_subtypes)\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_ingestion_file_path():
+    """The path the ingestion/ loaders are handed, logged at start and on failure.
+
+    Every guarded logger call in the five loaders already wraps it, so the module
+    scans stay green whether or not the name is listed. This is the sample that
+    fails if `file_path` is dropped from EXTERNAL_NAMES; the character count and
+    the PDF backend name logged next to it stay unlisted on purpose.
+    """
+    bare = 'logger.info("Extracting chunks from JSON file: %s", file_path)\n'
+    wrapped = 'logger.info("Extracting chunks from JSON file: %s", _sanitize_log_value(file_path))\n'
+    assert _lazy_findings(bare)
+    assert not _lazy_findings(wrapped)
+    assert not _lazy_findings('logger.debug("Successfully parsed %s, extracted %d characters", _sanitize_log_value(file_path), len(markdown_content))\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_reasoning_entity_name():
+    """An entity name pulled out of memory content, logged by reasoning/entity_linker.py.
+
+    Both guarded logger calls that carry it already wrap it, so the module scans
+    stay green whether or not the name is listed. This is the sample that fails
+    if `entity_name` is dropped from EXTERNAL_NAMES; the link cap and the edge
+    count logged next to it stay unlisted on purpose.
+    """
+    bare = 'logger.debug("EntityLinker: hit cap (%s) for entity \'%s\'", MAX_LINKS_PER_ENTITY, entity_name)\n'
+    wrapped = 'logger.debug("EntityLinker: hit cap (%s) for entity \'%s\'", MAX_LINKS_PER_ENTITY, _sanitize_log_value(entity_name))\n'
+    assert _lazy_findings(bare)
+    assert not _lazy_findings(wrapped)
+    assert not _lazy_findings('logger.info("EntityLinker: created %s shares_entity edges for %s", edges_created, memory_hash)\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_cache_manager_caller_inputs():
+    """What utils/cache_manager.py's get_or_create() is handed and logs.
+
+    `context_label` is listed in EXTERNAL_NAMES; `backend` only for this module,
+    through MODULE_EXTERNAL_NAMES. Every guarded logger call in the module
+    already wraps both, so the module scan stays green whether or not they are
+    listed. These are the samples that fail if either entry is dropped; the
+    PDF loader's internal `self.backend` stays allowed everywhere else.
+    """
+    extra = MODULE_EXTERNAL_NAMES["mcp_memory_service/utils/cache_manager.py"]
+    for bare, wrapped in (
+        ('logger.info("%s Call #%d", context_label, total_calls)\n',
+         'logger.info("%s Call #%d", _sanitize_log_value(context_label), total_calls)\n'),
+        ('logger.info("Reusing %s instance", backend)\n',
+         'logger.info("Reusing %s instance", _sanitize_log_value(backend))\n'),
+    ):
+        assert _lazy_findings(bare, extra)
+        assert not _lazy_findings(wrapped, extra)
+    assert not _lazy_findings('logger.info("PDF: %s using %s", _sanitize_log_value(file_path), self.backend)\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_external_embedding_endpoint():
+    """The endpoint and model embeddings/external_api.py logs when it connects.
+
+    `api_url` is listed in EXTERNAL_NAMES; `model_name` only for this module,
+    through MODULE_EXTERNAL_NAMES. The module's guarded call already wraps both,
+    so the module scan stays green whether or not they are listed. These are
+    the samples that fail if either entry is dropped; the embedding dimension
+    logged next to them, and reasoning/nli.py's own model name, stay allowed.
+    """
+    extra = MODULE_EXTERNAL_NAMES["mcp_memory_service/embeddings/external_api.py"]
+    for bare, wrapped in (
+        ('logger.info("connected: %s, dims: %d", self.api_url, self.embedding_dimension)\n',
+         'logger.info("connected: %s, dims: %d", _sanitize_log_value(self.api_url), self.embedding_dimension)\n'),
+        ('logger.info("model: %s", self.model_name)\n',
+         'logger.info("model: %s", _sanitize_log_value(self.model_name))\n'),
+    ):
+        assert _lazy_findings(bare, extra)
+        assert not _lazy_findings(wrapped, extra)
+    assert not _lazy_findings('logger.info("NLI model: %s", self.model_name)\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_ingestion_resolved_path():
+    """The resolved form of a caller's path, logged by ingestion/registry.py.
+
+    The registry's guarded call already wraps it, so the module scan stays
+    green whether or not the name is listed. This is the sample that fails if
+    `resolved_path` is dropped from EXTERNAL_NAMES; the loader class name logged
+    next to the path stays unlisted on purpose.
+    """
+    bare = 'logger.warning("File does not exist: %s", resolved_path)\n'
+    wrapped = 'logger.warning("File does not exist: %s", _sanitize_log_value(resolved_path))\n'
+    assert _lazy_findings(bare)
+    assert not _lazy_findings(wrapped)
+    assert not _lazy_findings('logger.debug("Found fallback loader %s for %s", loader_class.__name__, _sanitize_log_value(file_path))\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_server_impl_milvus_settings():
+    """MILVUS_URI and MILVUS_COLLECTION_NAME reach server_impl.py's init logs
+    from the environment, and neither is in EXTERNAL_NAMES, so they are listed
+    through MODULE_EXTERNAL_NAMES. Both init paths already wrap them; this is
+    the sample that fails if either name is dropped from the entry.
+    """
+    extra = MODULE_EXTERNAL_NAMES["mcp_memory_service/server_impl.py"]
+    for name in ("MILVUS_URI", "MILVUS_COLLECTION_NAME"):
+        bare = f'logger.info("Creating MilvusMemoryStorage (uri=%s)", {name})\n'
+        wrapped = f'logger.info("Creating MilvusMemoryStorage (uri=%s)", _sanitize_log_value({name}))\n'
+        assert _lazy_findings(bare, extra)
+        assert not _lazy_findings(bare), "not an EXTERNAL_NAMES entry: the module list carries it"
+        assert not _lazy_findings(wrapped, extra)
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_oauth_discovery_and_factory_values():
+    """`metadata.issuer` in web/oauth/discovery.py comes from OAUTH_ISSUER in
+    the environment, and `db_dir` in web/oauth/storage/factory.py is derived
+    from the caller's `db_path`. Neither name is in EXTERNAL_NAMES, so each is
+    listed through MODULE_EXTERNAL_NAMES; these samples fail if either entry is
+    dropped.
+    """
+    discovery_extra = MODULE_EXTERNAL_NAMES["mcp_memory_service/web/oauth/discovery.py"]
+    bare_issuer = 'logger.debug("Returning OAuth metadata: issuer=%s", metadata.issuer)\n'
+    wrapped_issuer = 'logger.debug("Returning OAuth metadata: issuer=%s", _sanitize_log_value(metadata.issuer))\n'
+    assert _lazy_findings(bare_issuer, discovery_extra)
+    assert not _lazy_findings(bare_issuer), "not an EXTERNAL_NAMES entry: the module list carries it"
+    assert not _lazy_findings(wrapped_issuer, discovery_extra)
+
+    factory_extra = MODULE_EXTERNAL_NAMES["mcp_memory_service/web/oauth/storage/factory.py"]
+    bare_db_dir = 'logger.info("Created OAuth database directory: %s", db_dir)\n'
+    wrapped_db_dir = 'logger.info("Created OAuth database directory: %s", _sanitize_log_value(db_dir))\n'
+    assert _lazy_findings(bare_db_dir, factory_extra)
+    assert not _lazy_findings(bare_db_dir), "not an EXTERNAL_NAMES entry: the module list carries it"
+    assert not _lazy_findings(wrapped_db_dir, factory_extra)
+
+
+@pytest.mark.unit
+def test_scans_cover_instance_logger_calls():
+    """Classes such as FileIngestionProcessor and CreativeAssociationEngine log
+    through `self.logger.<level>(...)`, which the shell gate already matches.
+    The AST and lazy scans must inspect `self.logger` calls too.
+    """
+    fstring_sample = "self.logger.info(" + 'f"Processing: {file_path.name}")\n'
+    assert _gate_findings(fstring_sample)
+    assert _ast_findings(fstring_sample)
+    assert _lazy_findings('self.logger.info("Processing: %s", file_path.name)\n')
+    assert not _lazy_findings('self.logger.info("Processing: %s", _sanitize_log_value(file_path.name))\n')
+    assert not _lazy_findings('self.logger.info("Discovered %d associations from %d pairs", count, total)\n')
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_migration_runner_and_litestream_paths():
+    """`name` in storage/migration_runner.py is parsed from migration filenames
+    on disk, and `config_path` in sync/litestream_config.py comes from the
+    caller. Neither name is in EXTERNAL_NAMES globally, so both are guarded via
+    MODULE_EXTERNAL_NAMES.
+    """
+    mig_extra = MODULE_EXTERNAL_NAMES["mcp_memory_service/storage/migration_runner.py"]
+    bare_mig = 'logger.info("Migration %03d_%s applied successfully", version, name)\n'
+    wrapped_mig = 'logger.info("Migration %03d_%s applied successfully", version, _sanitize_log_value(name))\n'
+    assert _lazy_findings(bare_mig, mig_extra)
+    assert not _lazy_findings(bare_mig), "not an EXTERNAL_NAMES entry: the module list carries it"
+    assert not _lazy_findings(wrapped_mig, mig_extra)
+
+    ls_extra = MODULE_EXTERNAL_NAMES["mcp_memory_service/sync/litestream_config.py"]
+    bare_ls = 'logger.info("Litestream configuration written to %s", config_path)\n'
+    wrapped_ls = 'logger.info("Litestream configuration written to %s", _sanitize_log_value(config_path))\n'
+    assert _lazy_findings(bare_ls, ls_extra)
+    assert not _lazy_findings(bare_ls), "not an EXTERNAL_NAMES entry: the module list carries it"
+    assert not _lazy_findings(wrapped_ls, ls_extra)
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_consolidation_memory_values():
+    """content_hash, exc and errors must be wrapped in consolidation/ logger calls.
+
+    These modules log hashes (content_hash) and exceptions (e, exc, errors)
+    that come from memories or from the storage layer.  Dropping a wrapper or
+    reverting to an f-string in any of them would break the three parametrized
+    module scans; this sentinel fails at the sample level so the regression is
+    caught even before the module-level scan runs.
+    """
+    # content_hash is listed in EXTERNAL_NAMES; a bare %s arg is flagged.
+    bare_hash = 'logger.warning("Failed to update timestamp for %s", memory.content_hash)\n'
+    wrapped_hash = 'logger.warning("Failed to update timestamp for %s", _sanitize_log_value(memory.content_hash))\n'
+    assert _lazy_findings(bare_hash)
+    assert not _lazy_findings(wrapped_hash)
+
+    # exc is listed in EXTERNAL_NAMES.
+    bare_exc = 'logger.warning("Failed to store insight ack sentinel for %r: %s", card.title, exc)\n'
+    wrapped_exc = 'logger.warning("Failed to store insight ack sentinel for %r: %s", card.title, _sanitize_log_value(exc))\n'
+    assert _lazy_findings(bare_exc)
+    assert not _lazy_findings(wrapped_exc)
+
+    # errors (a list from a consolidation report) is listed in EXTERNAL_NAMES.
+    bare_errors = 'self.logger.error("Consolidation %s completed with errors: %s", horizon, errors)\n'
+    wrapped_errors = 'self.logger.error("Consolidation %s completed with errors: %s", horizon, _sanitize_log_value(errors))\n'
+    assert _lazy_findings(bare_errors)
+    assert not _lazy_findings(wrapped_errors)
+
+    # `reason` in consolidator.py comes from store()'s return value (raw exception
+    # text); it is not in EXTERNAL_NAMES globally, so the module extra carries it.
+    con_extra = MODULE_EXTERNAL_NAMES["mcp_memory_service/consolidation/consolidator.py"]
+    bare_reason = 'self.logger.warning("Failed to store association memory for %s <-> %s: %s", a, b, reason)\n'
+    wrapped_reason = 'self.logger.warning("Failed to store association memory for %s <-> %s: %s", a, b, _sanitize_log_value(reason))\n'
+    assert _lazy_findings(bare_reason, con_extra)
+    assert not _lazy_findings(bare_reason), "not an EXTERNAL_NAMES entry: the module list carries it"
+    assert not _lazy_findings(wrapped_reason, con_extra)
+
+    # `inferred_rel` is the string returned by the relationship-inference model;
+    # it may be arbitrary text, so it too is guarded via the module extra.
+    bare_inferred = 'self.logger.debug("Inferred relationship \'%s\' (confidence: %.2f) for %s <-> %s", inferred_rel, confidence, a, b)\n'
+    wrapped_inferred = 'self.logger.debug("Inferred relationship \'%s\' (confidence: %.2f) for %s <-> %s", _sanitize_log_value(inferred_rel), confidence, a, b)\n'
+    assert _lazy_findings(bare_inferred, con_extra)
+    assert not _lazy_findings(bare_inferred), "not an EXTERNAL_NAMES entry: the module list carries it"
+    assert not _lazy_findings(wrapped_inferred, con_extra)
+
+    # An f-string in a consolidation logger call is caught by the AST scan.
+    fstring_sample = 'self.logger.info(f"Completed {time_horizon} consolidation in {duration:.2f}s")\n'
+    assert _ast_findings(fstring_sample)
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_handler_and_web_api_values():
+    """Outside values in the last six modules brought under the guard must stay wrapped.
+
+    server/handlers/quality.py logs the error message it builds from the
+    tool's `action` argument and the exception; web/api/documents.py logs the
+    path of an uploaded file; web/api/configuration.py logs the client_id the
+    OAuth token carries in its AUDIT lines; storage/sync/bootstrap.py logs the
+    install summary that carries the peer's watermark. The graph handler's
+    path length is a count, read into its own name so `path` is not logged
+    bare. Dropping a wrapper or reverting to an f-string in any of them would
+    break the parametrized module scans; this sentinel fails at the sample
+    level so the regression is caught before the module-level scan runs.
+    """
+    # error_msg is listed in EXTERNAL_NAMES; the traceback text is not.
+    bare_msg = 'logger.error("%s\\n%s", error_msg, traceback.format_exc())\n'
+    wrapped_msg = 'logger.error("%s\\n%s", _sanitize_log_value(error_msg), traceback.format_exc())\n'
+    assert _lazy_findings(bare_msg)
+    assert not _lazy_findings(wrapped_msg)
+
+    # file_path (an upload's temp file) is listed in EXTERNAL_NAMES.
+    bare_path = 'logger.debug("Could not delete temp file %s", file_path)\n'
+    wrapped_path = 'logger.debug("Could not delete temp file %s", _sanitize_log_value(file_path))\n'
+    assert _lazy_findings(bare_path)
+    assert not _lazy_findings(wrapped_path)
+
+    # client_id comes from the OAuth token; it is listed in EXTERNAL_NAMES.
+    bare_user = 'logger.warning("AUDIT: Cloudflare credentials updated by %s (auth: %s)", user.client_id, user.auth_method)\n'
+    wrapped_user = 'logger.warning("AUDIT: Cloudflare credentials updated by %s (auth: %s)", _sanitize_log_value(user.client_id), _sanitize_log_value(user.auth_method))\n'
+    assert _lazy_findings(bare_user)
+    assert not _lazy_findings(wrapped_user)
+
+    # result (the bootstrap summary, which carries the peer's watermark) is listed.
+    bare_result = 'logger.info("Bootstrap from peer %s complete: %s", _sanitize_log_value(peer_id), result)\n'
+    wrapped_result = 'logger.info("Bootstrap from peer %s complete: %s", _sanitize_log_value(peer_id), _sanitize_log_value(result))\n'
+    assert _lazy_findings(bare_result)
+    assert not _lazy_findings(wrapped_result)
+
+    # len(path) mentions `path`; the count read into its own name does not.
+    bare_len = 'logger.info("Found path of length %s between memories", len(path))\n'
+    named_len = 'logger.info("Found path of length %s between memories", path_length)\n'
+    assert _lazy_findings(bare_len)
+    assert not _lazy_findings(named_len)
+
+    # An f-string in one of these modules' logger calls is caught by the AST scan.
+    fstring_sample = 'logger.info(f"Extracted subgraph: {len(subgraph[\'nodes\'])} nodes")\n'
+    assert _ast_findings(fstring_sample)
+
+
+@pytest.mark.unit
+def test_lazy_scan_flags_sync_apply_reason():
+    """The apply reason storage/sync/orchestrator.py logs must stay wrapped.
+
+    `result.reason` comes from apply_remote_event() in storage/sync/apply.py,
+    and several reasons carry the peer's data or an exception text (the
+    envelope's schema_version, "Apply failed: {e}"). Dropping the wrapper in
+    the "Applied event" or "not applied" line would break the module scan;
+    this sentinel fails at the sample level first.
+    """
+    bare = 'logger.warning("Event %s (seq=%s) not applied: %s", _sanitize_log_value(event_id), _sanitize_log_value(event_seq), result.reason)\n'
+    wrapped = 'logger.warning("Event %s (seq=%s) not applied: %s", _sanitize_log_value(event_id), _sanitize_log_value(event_seq), _sanitize_log_value(result.reason))\n'
+    assert _lazy_findings(bare)
+    assert not _lazy_findings(wrapped)

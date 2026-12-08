@@ -51,7 +51,10 @@ def test_dashboard_renders_stored_labels_as_text(view):
     script += "\nconst app = Object.create(MemoryDashboard.prototype);\n"
     script += f"const payload = {json.dumps(payload)};\n"
     script += """
-const container = {innerHTML: '', addEventListener() {}};
+const children = {};
+const container = {innerHTML: '', addEventListener() {},
+    querySelector(key) { return children[key] ??= {innerHTML: '', value: ''}; }
+};
 global.document = {getElementById: () => container};
 const tag = {tag: payload, count: 11, percentage: 100, growth_rate: null};
 const view = process.argv[2];
@@ -64,7 +67,7 @@ if (view === 'cooccurrence') app.renderTopTagsReport(container, {
 if (view === 'types') app.renderMemoryTypesChart(container, {
     types: [{memory_type: payload, count: 11, percentage: 100}]
 });
-console.log(container.innerHTML);
+console.log(container.innerHTML + Object.values(children).map(c => c.innerHTML).join(''));
 """
     result = subprocess.run(["node", "-", view], input=script, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
@@ -87,3 +90,22 @@ console.log(container.innerHTML);
     assert all(tag != "img" for tag, _ in parsed.elements)
     assert all(not key.startswith("on") for _, attrs in parsed.elements for key in attrs)
     assert payload in "".join(parsed.text)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_memory_details_modal_renders_stored_type_as_text():
+    """GHSA-6wcg-fr6r-q2m5: the details modal printed the stored memory_type raw."""
+    source = APP_JS.read_text()
+    script = source[source.index("class MemoryDashboard {"):source.index("// Initialize the application when DOM is ready")]
+    script += """
+const app = Object.create(MemoryDashboard.prototype);
+console.log(app.renderMemoryDetails({
+    memory_type: '<img src=x onerror="window.compromised=1">', content_hash: '<b>hash</b>',
+    content: 'text', created_at: 1, tags: [], metadata: {}
+}));
+"""
+    result = subprocess.run(["node", "-"], input=script, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "<img" not in result.stdout
+    assert "<b>hash" not in result.stdout
+    assert "&lt;img src=x onerror=&quot;window.compromised=1&quot;&gt;" in result.stdout

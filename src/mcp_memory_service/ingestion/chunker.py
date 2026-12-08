@@ -55,7 +55,7 @@ class TextChunker:
         self.strategy = strategy or ChunkingStrategy()
         
         # Sentence boundary patterns
-        self.sentence_endings = re.compile(r'[.!?]+\s+')
+        self.sentence_endings = re.compile(r'(?<=[.!?])\s+')
         self.paragraph_separator = re.compile(r'\n\s*\n')
         
         # Common section headers (for structured documents)
@@ -100,7 +100,7 @@ class TextChunker:
             })
             result.append((chunk_text, chunk_metadata))
         
-        logger.debug(f"Created {len(result)} chunks from {len(text)} characters")
+        logger.debug("Created %d chunks from %d characters", len(chunks), len(text))
         return result
     
     def _chunk_by_paragraphs(self, text: str) -> List[str]:
@@ -220,6 +220,11 @@ class TextChunker:
             if len(chunk) >= self.strategy.min_chunk_size:
                 chunks.append(chunk)
             
+            # This chunk reached the end of the text. Stepping back by the
+            # overlap would emit a trailing chunk already contained in this one.
+            if end >= len(text):
+                break
+            
             # Move start position with overlap
             start = max(start + 1, end - self.strategy.chunk_overlap)
         
@@ -235,6 +240,9 @@ class TextChunker:
         Returns:
             Overlap text to include in next chunk
         """
+        if self.strategy.chunk_overlap <= 0:
+            return ""
+
         if len(text) <= self.strategy.chunk_overlap:
             return text + " "
         

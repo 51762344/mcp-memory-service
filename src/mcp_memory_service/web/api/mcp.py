@@ -17,8 +17,14 @@ from pydantic import BaseModel, ConfigDict
 
 from ..._version import __version__
 from ...compat import _sanitize_log_value
+from ...utils.agent_context import (
+    reset_current_agent_id,
+    reset_current_agent_read_filter,
+    set_current_agent_id,
+    set_current_agent_read_filter,
+)
 from ...utils.tool_rate_limit import resolve_caller_identity
-from ..oauth.middleware import require_read_access, AuthenticationResult
+from ..oauth.middleware import require_read_access, get_current_user, AuthenticationResult
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +52,36 @@ async def _requires_write(server, tool_name: Optional[str], arguments: Optional[
     the SSE and Streamable HTTP transports use too (GHSA-9x7v-2vjj-xghg).
     """
     return await server.tool_requires_write(tool_name, arguments)
+
+
+async def _scope_refusal(server, user, request_id, tool_name: str, arguments: dict) -> Optional[JSONResponse]:
+    """Return the 403 for a tool call the caller's scope does not cover, else None.
+
+    Mutating tools require 'write', read-only tools require 'read'
+    (GHSA-2r68-g678-7qr3). A global 'read'/'write' grants every store.
+    'read:<store>'/'write:<store>' grants exactly that store, and only where
+    MemoryServer.store_grant_target says the call stays inside it (the same rule
+    the SDK transports apply); anything else, including a call with no `store`,
+    requires the global operation scope.
+    """
+    operation = "write" if await _requires_write(server, tool_name, arguments) else "read"
+    target = await server.store_grant_target(tool_name, arguments)
+    if user.has_store_scope(operation, target):
+        return None
+    required = (
+        f"'{operation}' (global)" if target is None
+        else f"'{operation}' or '{operation}:{target}'"
+    )
+    response = MCPResponse(
+        id=request_id,
+        error={
+            "code": -32003,
+            "message": f"Insufficient scope: tool requires {required} access",
+            "data": {"required_scope": operation, "tool": tool_name, "store": arguments.get("store")},
+        },
+    )
+    return JSONResponse(content=response.model_dump(exclude_none=True), status_code=403)
+
 
 router = APIRouter(prefix="/mcp", tags=["mcp"])
 
@@ -119,11 +155,21 @@ def _get_memory_server():
 
 def _tool_to_dict(tool) -> Dict[str, Any]:
     """Convert an `mcp.types.Tool` to the wire shape MCP-over-HTTP returns."""
-    return {
+    out: Dict[str, Any] = {
         "name": tool.name,
         "description": tool.description,
         "inputSchema": tool.inputSchema,
     }
+    # The stdio transport serializes annotations through the SDK; this shim
+    # used to drop them, so remote clients never saw readOnlyHint /
+    # destructiveHint and could not pre-classify write tools the way stdio
+    # clients can.
+    if tool.annotations is not None:
+        if hasattr(tool.annotations, "model_dump"):
+            out["annotations"] = tool.annotations.model_dump(exclude_none=True)
+        else:
+            out["annotations"] = dict(tool.annotations)
+    return out
 
 
 def _wrap_tool_result(result, is_error: bool = False) -> Dict[str, Any]:
@@ -157,9 +203,14 @@ def _wrap_tool_result(result, is_error: bool = False) -> Dict[str, Any]:
 async def mcp_endpoint(
     request: MCPRequest,
     http_request: Request,
-    user: AuthenticationResult = Depends(require_read_access)
+    user: AuthenticationResult = Depends(get_current_user)
 ):
-    """Main MCP protocol endpoint. Delegates to the shared MemoryServer."""
+    """Main MCP protocol endpoint. Delegates to the shared MemoryServer.
+
+    Scope is enforced per tool call (see tools/call below), not at the route,
+    so a store-restricted token (e.g. ``read:projectA``) can still initialize
+    and list tools but may only invoke tools within its stores.
+    """
     try:
         # JSON-RPC 2.0: a message without `id` is a Notification; the server
         # MUST NOT reply. MCP Streamable HTTP requires HTTP 202 Accepted with
@@ -182,6 +233,11 @@ async def mcp_endpoint(
                     },
                 },
             )
+            return JSONResponse(content=response.model_dump(exclude_none=True))
+
+        elif request.method == "ping":
+            # MCP liveness check: the spec requires an empty result object.
+            response = MCPResponse(id=request.id, result={})
             return JSONResponse(content=response.model_dump(exclude_none=True))
 
         elif request.method == "tools/list":
@@ -230,36 +286,19 @@ async def mcp_endpoint(
                 )
                 return JSONResponse(content=response.model_dump(exclude_none=True))
 
-            # Mutating tools require 'write' scope even through MCP. Read-only
-            # tools remain accessible with 'read' scope (GHSA-2r68-g678-7qr3).
-            if await _requires_write(server, tool_name, arguments) and not user.has_scope("write"):
-                response = MCPResponse(
-                    id=request.id,
-                    error={
-                        "code": -32003,
-                        "message": "Insufficient scope: tool requires 'write' access",
-                        "data": {"required_scope": "write", "tool": tool_name},
-                    },
-                )
-                return JSONResponse(
-                    content=response.model_dump(exclude_none=True),
-                    status_code=403,
-                )
+            refusal = await _scope_refusal(server, user, request.id, tool_name, arguments)
+            if refusal is not None:
+                return refusal
 
-            # Resolve the rate-limit identity from the transport BEFORE the
-            # arguments rewrite below: the shim copies X-Agent-ID into
-            # arguments["agent_id"] when the call has none, and the limiter
-            # must never read tool arguments (#1096).
+            # The rate limiter reads transport identity, never tool arguments.
             caller_identity = resolve_caller_identity(
                 http_request.headers.get("X-Agent-ID"),
                 http_request.client.host if http_request.client else None,
             )
-
-            # Inject X-Agent-ID header if agent_id argument not explicitly provided
-            if not arguments.get("agent_id"):
-                header_agent_id = http_request.headers.get("X-Agent-ID")
-                if header_agent_id:
-                    arguments["agent_id"] = header_agent_id.strip()
+            header_agent_id = http_request.headers.get("X-Agent-ID")
+            agent_id = header_agent_id.strip() if header_agent_id else None
+            agent_context_token = set_current_agent_id(agent_id)
+            read_filter_token = set_current_agent_read_filter(agent_id)
 
             # This path bypasses the SDK wrapper, so a tool exception would surface
             # as JSON-RPC -32603 (a request error) instead of the tool result with
@@ -280,6 +319,9 @@ async def mcp_endpoint(
                     result=_wrap_tool_result(text_contents, is_error=True),
                 )
                 return JSONResponse(content=response.model_dump(exclude_none=True))
+            finally:
+                reset_current_agent_read_filter(read_filter_token)
+                reset_current_agent_id(agent_context_token)
 
             response = MCPResponse(
                 id=request.id,

@@ -37,6 +37,7 @@ from ..oauth.middleware import require_read_access, require_write_access, Authen
 
 from ...ingestion import get_loader_for_file, SUPPORTED_FORMATS
 from ...models.memory import Memory
+from ...models.ontology import coerce_memory_type
 from ...utils import _process_and_store_chunk, generate_content_hash
 from ..dependencies import get_storage
 
@@ -48,10 +49,7 @@ router = APIRouter()
 MAX_TAG_LENGTH = 100
 
 
-def _sanitize_log_value(value: object) -> str:
-    """Sanitize a user-provided value for safe inclusion in log messages."""
-    return str(value).replace("\n", "\\n").replace("\r", "\\r").replace("\x1b", "\\x1b")
-
+from ...compat import _sanitize_log_value
 
 def parse_and_validate_tags(tags: str) -> List[str]:
     """
@@ -148,6 +146,18 @@ class UploadStatus(BaseModel):
     created_at: datetime
     completed_at: Optional[datetime] = None
 
+
+def _cleanup_temp_files(*paths: Optional[str]) -> None:
+    """Best-effort removal of temporary files during upload error handling."""
+    for path in paths:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                # File already deleted or unreachable; ignore cleanup errors
+                pass
+
+
 @router.post("/upload", response_model=Dict[str, Any])
 async def upload_document(
     background_tasks: BackgroundTasks,
@@ -174,6 +184,7 @@ async def upload_document(
     Uses FastAPI BackgroundTasks for proper async processing.
     """
     logger.info("Document upload endpoint called")
+    temp_path = None
     try:
         # Read file content
         file_content = await file.read()
@@ -237,7 +248,13 @@ async def upload_document(
             "message": f"Document {file.filename} queued for processing"
         }
 
+    except HTTPException:
+        # File creation currently happens after validation, but guard against
+        # leaks if validation or file creation order changes in the future.
+        _cleanup_temp_files(temp_path)
+        raise
     except Exception:
+        _cleanup_temp_files(temp_path)
         logger.exception("Upload error")
         raise HTTPException(status_code=500, detail="Internal server error")
 
@@ -264,6 +281,7 @@ async def batch_upload_documents(
     Returns:
         Batch upload session information
     """
+    temp_paths = []
     try:
         if not files:
             raise HTTPException(status_code=400, detail="No files provided")
@@ -273,7 +291,6 @@ async def batch_upload_documents(
 
         # Create batch upload session
         batch_id = str(uuid.uuid4())
-        temp_paths = []
 
         # Validate and save all files
         for file in files:
@@ -294,9 +311,9 @@ async def batch_upload_documents(
                 suffix=safe_ext
             )
             temp_path = temp_file.name
+            temp_paths.append((file.filename, temp_path, len(content)))
             with temp_file:
                 temp_file.write(content)
-            temp_paths.append((file.filename, temp_path, len(content)))
 
         # Calculate total file size for the batch
         total_file_size = sum(file_size for _, _, file_size in temp_paths)
@@ -328,7 +345,11 @@ async def batch_upload_documents(
             "message": f"Batch of {len(files)} documents queued for processing"
         }
 
+    except HTTPException:
+        _cleanup_temp_files(*(p for _, p, _ in temp_paths))
+        raise
     except Exception:
+        _cleanup_temp_files(*(p for _, p, _ in temp_paths))
         logger.exception("Batch upload error")
         raise HTTPException(status_code=500, detail="Internal server error")
 
@@ -445,7 +466,7 @@ async def process_single_file_upload(
                     content=chunk.content,
                     content_hash=generate_content_hash(chunk.content),
                     tags=list(set(all_tags)),  # Remove duplicates
-                    memory_type=memory_type,
+                    memory_type=coerce_memory_type(memory_type),
                     metadata=chunk_metadata
                 )
 
@@ -488,7 +509,7 @@ async def process_single_file_upload(
         try:
             os.unlink(file_path)
         except Exception:
-            logger.debug("Could not delete temp file %s", file_path)
+            logger.debug("Could not delete temp file %s", _sanitize_log_value(file_path))
 
 
 async def process_batch_upload(
@@ -599,10 +620,9 @@ async def process_batch_upload(
             # Note: send_progress_update removed - progress tracking via polling instead
 
 # Clean up old completed sessions periodically
-@router.on_event("startup")  # TODO: Migrate to lifespan context manager in app.py (FastAPI 0.109+)
-async def cleanup_old_sessions():
-    """Clean up old completed upload sessions."""
-    async def cleanup():
+async def cleanup_sessions_loop():
+    """Clean up old completed upload sessions periodically."""
+    try:
         while True:
             await asyncio.sleep(3600)  # Clean up every hour
             current_time = datetime.now()
@@ -617,8 +637,9 @@ async def cleanup_old_sessions():
             for upload_id in to_remove:
                 del upload_sessions[upload_id]
                 logger.debug("Cleaned up old upload session: %s", upload_id)
-
-    asyncio.create_task(cleanup())
+    except asyncio.CancelledError:
+        logger.debug("Document upload session cleanup task cancelled")
+        raise
 
 @router.delete("/remove/{upload_id}")
 async def remove_document(

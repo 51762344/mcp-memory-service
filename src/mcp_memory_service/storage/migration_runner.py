@@ -1,11 +1,14 @@
 """Schema migration runner with version tracking and registry."""
 
 import hashlib
+import locale
 import logging
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+
+from ..compat import _sanitize_log_value
 
 logger = logging.getLogger(__name__)
 
@@ -95,9 +98,33 @@ class MigrationRunner:
         except sqlite3.OperationalError:
             return 7
 
+    @staticmethod
+    def _read_sql(path: Path) -> str:
+        """Read a migration file as UTF-8, the encoding the files are written in.
+
+        Without an explicit encoding Python on Windows (before 3.15) decodes with
+        the locale code page, and cp950/cp949 cannot decode the UTF-8 punctuation
+        in 008 and 010, which stopped every later migration (#1789).
+        """
+        return path.read_text(encoding="utf-8")
+
     def _checksum(self, path: Path) -> str:
         """SHA256 checksum of migration file content."""
-        return hashlib.sha256(path.read_text().encode()).hexdigest()
+        return hashlib.sha256(self._read_sql(path).encode()).hexdigest()
+
+    @staticmethod
+    def _legacy_checksum(path: Path) -> str | None:
+        """Checksum as runners before #1789 recorded it on this machine.
+
+        They decoded with the locale encoding. Where that is not UTF-8 but could
+        still decode the file (cp1252, for one), the stored checksum hashes the
+        mis-decoded text and must not be reported as a modified migration.
+        """
+        encoding = locale.getpreferredencoding(False)
+        try:
+            return hashlib.sha256(path.read_text(encoding=encoding).encode()).hexdigest()
+        except (UnicodeDecodeError, LookupError):
+            return None
 
     def _stamp_baseline(self, conn) -> list[int]:
         """Stamp pre-existing migrations as applied without re-executing.
@@ -110,16 +137,17 @@ class MigrationRunner:
         """
         applied = set(self._get_applied_versions(conn))
 
-        # Delta-sync recovery (15/16): probe these INDEPENDENTLY of the legacy baseline below,
-        # and only when absent from the registry. A partial manual rollback can leave v15
-        # registered while v16's row was removed but its columns retained; without this, the
-        # forward migration would re-run the unconditional ADD COLUMN and fail duplicate-column
-        # (Greptile). This runs even when the registry is non-empty, but is a strict no-op unless
-        # the artifact exists AND its registry row is missing — so it never changes the legacy
-        # 8-11 baseline semantics handled further down.
+        # Independent recovery probes (15/16 delta-sync, 20 belief embedding): probe these
+        # INDEPENDENTLY of the legacy baseline below, and only when absent from the registry.
+        # A partial manual rollback can leave the primary artifact (table/column) in place
+        # while its registry row was removed; without this, the forward migration would re-run
+        # the unconditional ADD COLUMN/TABLE and fail duplicate (Greptile). Strict no-op unless
+        # the artifact exists AND its registry row is missing — never changes the legacy 8-11
+        # baseline semantics handled further down.
         delta_probes = {
             15: "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_events'",
             16: "SELECT 1 FROM pragma_table_info('sync_events') WHERE name='hlc_physical'",
+            20: "SELECT 1 FROM pragma_table_info('beliefs') WHERE name='embedding'",
         }
         recovered = self._stamp_probes(
             conn, {v: sql for v, sql in delta_probes.items() if v not in applied}
@@ -151,7 +179,7 @@ class MigrationRunner:
                 (str(max_version),),
             )
             conn.commit()
-            logger.info(f"Baseline stamp: registered migrations {stamped} (existing DB detected)")
+            logger.info("Baseline stamp: registered migrations %s (existing DB detected)", stamped)
 
         return stamped
 
@@ -177,6 +205,8 @@ class MigrationRunner:
         artifact_repairs = {
             16: "CREATE INDEX IF NOT EXISTS idx_sync_events_hlc "
                 "ON sync_events(hlc_physical, hlc_logical, agent_id, event_id)",
+            20: "CREATE INDEX IF NOT EXISTS idx_beliefs_embedding_pending "
+                "ON beliefs(belief_hash) WHERE embedding IS NULL",
         }
 
         stamped = []
@@ -255,7 +285,7 @@ class MigrationRunner:
                     result["applied"].append({"version": version, "name": name})
                     continue
 
-                sql = path.read_text()
+                sql = self._read_sql(path)
                 checksum = self._checksum(path)
                 now = datetime.now(timezone.utc).isoformat()
 
@@ -274,11 +304,16 @@ class MigrationRunner:
                     )
                     conn.execute("COMMIT")
                     result["applied"].append({"version": version, "name": name})
-                    logger.info(f"Migration {version:03d}_{name} applied successfully")
+                    logger.info("Migration %03d_%s applied successfully", version, _sanitize_log_value(name))
                 except Exception as e:
                     conn.execute("ROLLBACK")
                     result["error"] = f"Migration {version:03d}_{name} failed: {e}"
-                    logger.error(result["error"])
+                    logger.error(
+                        "Migration %03d_%s failed: %s",
+                        version,
+                        _sanitize_log_value(name),
+                        _sanitize_log_value(e),
+                    )
                     break
 
         except Exception as e:
@@ -307,7 +342,7 @@ class MigrationRunner:
         for version, name, path in migrations:
             if version in registry_by_version:
                 stored = registry_by_version[version].get("checksum")
-                if stored and stored != self._checksum(path):
+                if stored and stored not in (self._checksum(path), self._legacy_checksum(path)):
                     checksum_mismatches.append({"version": version, "name": name, "filename": path.name})
 
         healthy = len(pending) == 0 and len(checksum_mismatches) == 0

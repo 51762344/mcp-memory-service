@@ -169,7 +169,7 @@ fi
 
 # Find best Python (prefer 3.12 or 3.13, avoid 3.14+)
 find_compatible_python() {
-    for py in python3.12 python3.13 python3.11 python3.10; do
+    for py in python3.12 python3.13 python3.11; do
         if command -v "$py" &> /dev/null; then
             local version=$("$py" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null)
             local minor=$(echo "$version" | cut -d. -f2)
@@ -498,6 +498,19 @@ else
         log_error "Server health check timeout after ${MAX_WAIT}s"
         log_info "Check logs: tail -50 /tmp/mcp-memory-*.log"
         exit 1
+    fi
+fi
+
+# Optional: ask a sync hub to move to the latest release as well. The hub decides
+# what to install (scripts/service/update_to_latest_release.sh, release tags only);
+# this only starts its update unit. A failure here never fails the local update.
+if [ -n "${MCP_HUB_UPDATE_SSH_HOST:-}" ]; then
+    log_step "Asking hub ${MCP_HUB_UPDATE_SSH_HOST} to check for a new release..."
+    if ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$MCP_HUB_UPDATE_SSH_HOST" \
+        "${MCP_HUB_UPDATE_REMOTE_CMD:-sudo -n systemctl start --no-block mcp-memory-update.service}"; then
+        log_success "Hub update unit started"
+    else
+        log_warning "Could not start the hub update unit (the hub's own timer will catch up)"
     fi
 fi
 
